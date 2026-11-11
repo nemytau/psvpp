@@ -899,3 +899,11 @@ in the aggressive phase) changes the numbers of Experiment 10 — references and
 retrained on the corrected dynamics); not planned in detail yet.
 
 **Status**: run 2026-11-10 15:00 – 2026-11-11 04:10 from the frozen worktree, 19/19 chunks, no failures; analysis written automatically.
+
+
+## 18. Experiments 11 and 12 (2026-11-11) — see `docs/EXP11_12_RUNBOOK.md`
+
+Experiment 11 (the Experiment 10 queue on the corrected engine and the new cost model, 50 / 50 / 10 test instances, 3 seeds, FCR and VNR controls, frozen
+references) runs on a rented Hetzner server; stage 2 adds the time-aware reward with 3 seeds. Experiment 12 (RL chooses improvement sequences from a library of 11,
+destroy + repair fixed, three reward arms including an end-of-restart reward, 1M steps, 1 seed per arm first) follows on the same server after stage 2, after a
+tuning run on a validation set on the Mac. Order of steps, commands, costs, decisions and parked ideas are in the runbook.
