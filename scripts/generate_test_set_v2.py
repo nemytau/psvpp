@@ -214,10 +214,14 @@ def write_design(output_root: Path, rows: List[Dict]) -> Path:
 
 
 def main() -> None:
+    global SEED_BASE
     parser = argparse.ArgumentParser(description="Generate the diversified test sets (50 per size).")
     parser.add_argument("--output-root", default=os.environ.get("PSVPP_GENERATED_ROOT", "data/generated"))
     parser.add_argument("--sizes", nargs="+", default=list(SIZE_SPECS), choices=list(SIZE_SPECS))
     parser.add_argument("--print-design", action="store_true", help="Print the design only; write nothing")
+    parser.add_argument("--seed-base", type=int, default=SEED_BASE,
+                        help=f"First instance seed (default {SEED_BASE}, the test set of Experiments 8-12). Another value gives a different "
+                             "set of instances of the same design, e.g. a validation set (scripts/generate_validation_set.py)")
     parser.add_argument("--no-cap", action="store_true", help="Use the tier's full installation range in every DF cell")
     parser.add_argument(
         "--vessels",
@@ -227,6 +231,7 @@ def main() -> None:
         help="Override the fleet size of a tier, e.g. --vessels large=18 (default: small 9, medium 9, large 18)",
     )
     args = parser.parse_args()
+    SEED_BASE = args.seed_base
     if args.no_cap:
         N_RANGE_OVERRIDES.clear()
     for item in args.vessels:

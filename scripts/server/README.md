@@ -71,3 +71,16 @@ rsync -a -e "ssh -i ~/.ssh/hetzner_psvpp" psvpp@<ip>:psvpp/logs/     <local logs
 ```
 
 Then **delete the server in the Hetzner console** (a stopped server is still billed).
+
+## Experiment 12 (RL chooses improvement sequences; queued after stage 2)
+
+```bash
+# on the Mac, after Experiment 11's stage 2 has finished on the server:
+PSVPP_SSH_KEY=~/.ssh/hetzner_psvpp scripts/server/deploy.sh psvpp@<ip>
+# on the server:
+scripts/server/launch_exp11.sh exp12      # checks stage 2 is done, rebuilds the Rust extension (new optional improvement_sequence argument), preflight incl. tests, then the queue in tmux "exp12"
+```
+
+Do NOT deploy or rebuild while an Experiment 11 stage is running (the queue starts new tasks from the files on disk and the CPU-time budgets assume an
+unchanged machine). Experiment 12 reuses Experiment 11's frozen references; `run_exp8_rerun.py --exp12` refuses to start without them. Development and
+reward-weight tuning happen on the Mac with `data/exp12_validation` (`scripts/generate_validation_set.py`), never on the test instances.

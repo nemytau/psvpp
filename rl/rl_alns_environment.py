@@ -708,6 +708,12 @@ class ALNSEnvironment(gym.Env):
         
         # Decode action into operator indices
         destroy_idx, repair_idx, improvement_idx = self._encode_action(action)
+        # Experiment 12 (improvement_library_v1): the action stands for a whole improvement SEQUENCE (possibly empty), which the
+        # engine runs after destroy + repair; `improvement_idx` above is then only its last operator (state features, logs).
+        # Action modules without `sequence_for` pass nothing extra, so every other path is unchanged.
+        improvement_sequence = (
+            self.action_impl.sequence_for(int(action)) if hasattr(self.action_impl, "sequence_for") else None
+        )
         backbone_controlled = destroy_idx is None and repair_idx is None
         improvement_only = improvement_idx is not None and backbone_controlled
         # isinstance, not a name-string list: this must automatically cover every
@@ -762,6 +768,7 @@ class ALNSEnvironment(gym.Env):
                 if (
                     selected_improvement_idx is None
                     and self.force_baseline_improvement
+                    and improvement_sequence is None
                 ):
                     selected_improvement_idx = self._resolve_baseline_improvement_idx()
                     baseline_improvement_triggered = selected_improvement_idx is not None
@@ -772,6 +779,7 @@ class ALNSEnvironment(gym.Env):
                     repair_operator_idx=repair_arg,
                     improvement_operator_idx=selected_improvement_idx,
                     mode="explicit",
+                    **({"improvement_sequence": improvement_sequence} if improvement_sequence is not None else {}),
                 )
 
             if (

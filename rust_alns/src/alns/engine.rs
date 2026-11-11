@@ -809,13 +809,34 @@ impl ALNSEngine {
         iteration: usize,
         improvement_operator_idx: Option<usize>,
     ) -> Result<ALNSMetrics, String> {
+        self.run_iteration_with_sequence(mode, iteration, improvement_operator_idx, None)
+    }
+
+    /// Like `run_iteration`, but a caller-chosen improvement sequence (any order and length, an empty one meaning
+    /// "no improvement") replaces the single improvement operator. Used by the improvement-library action space
+    /// (Experiment 12). Baseline and reinforcement-learning modes only: Kisialiou mode has its own fixed sequence.
+    /// `None` is exactly `run_iteration`.
+    pub fn run_iteration_with_sequence(
+        &mut self,
+        mode: ALNSRunMode,
+        iteration: usize,
+        improvement_operator_idx: Option<usize>,
+        improvement_sequence_override: Option<&[usize]>,
+    ) -> Result<ALNSMetrics, String> {
         let (destroy_operator_idx, repair_operator_idx) = self.resolve_operator_pair(mode);
 
-        let improvement_sequence: Vec<usize> = match self.algorithm_mode {
-            ALNSAlgorithmMode::Baseline | ALNSAlgorithmMode::ReinforcementLearning => {
+        let improvement_sequence: Vec<usize> = match (improvement_sequence_override, self.algorithm_mode) {
+            (Some(_), ALNSAlgorithmMode::Kisialiou) => {
+                return Err(
+                    "improvement_sequence cannot be given in kisialiou mode (it runs its own fixed sequence)"
+                        .to_string(),
+                )
+            }
+            (Some(sequence), _) => sequence.to_vec(),
+            (None, ALNSAlgorithmMode::Baseline) | (None, ALNSAlgorithmMode::ReinforcementLearning) => {
                 improvement_operator_idx.iter().copied().collect()
             }
-            ALNSAlgorithmMode::Kisialiou => {
+            (None, ALNSAlgorithmMode::Kisialiou) => {
                 let mut sequence = self.compute_kisialiou_improvement_sequence();
                 if let Some(extra_idx) = improvement_operator_idx {
                     sequence.push(extra_idx);

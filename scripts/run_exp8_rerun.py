@@ -93,7 +93,10 @@ BASELINE_MODULE = "adaptive_weighted_v2"
 REF = dict(action="op_triple_v2", state="features_improvement_v3")
 # op_triple_v2 index = d*16 + r*4 + i; d (shaw, random, worst), r (greedy, regret2, regret3,
 # first-fit), i (VNR, FCR, relocation, swap): the triples Exp 8/9 policies collapsed to.
-FIXED_TRIPLES = {"fcr": 29, "reloc": 30, "vnr": 28}
+FIXED_TRIPLES = {"fcr": 29, "reloc": 30, "vnr": 28,
+                 # Experiment 12: ids of rl/modules/actions.py IMPROVEMENT_LIBRARY_V1 (library "fcr" and "vnr" are exactly Experiment 11's
+                 # FCR and VNR controls, checked in tests/test_improvement_library.py, so only the new sequences need controls)
+                 "fcr_vnr": 3, "vnr_reloc": 6, "kisialiou_chain": 10}
 CONTROLS = {"small": ("fcr", "reloc"), "medium": ("fcr",), "large": ("fcr",)}
 REFERENCE_CHUNKS = {"small": 2, "medium": 5, "large": 12}
 EVAL_SHARDS = {"small": 1, "medium": 3, "large": 6}
@@ -113,6 +116,11 @@ N_TEST = 50
 EXP11 = False
 EVAL_SEED = SEED          # evaluation seed of every task = the seed in the keys of the reference caches
 TRAIN_SEEDS = {"small": (SEED,), "medium": (SEED,), "large": (SEED,)}  # one trained model per seed (the model is the replication unit)
+ALT_SEEDS: Dict[str, tuple] = {}      # training seeds of the second reward (alns_score_time_v1) per size; default: (SEED,)
+EXP12 = False                         # Experiment 12: improvement library, three reward arms (see _configure_exp12)
+VALIDATION = False                    # Experiment 12 development run on data/exp12_validation (own prefix, own references)
+MAIN_REWARDS = [("main", "delta_cost_v9")]  # (axis, reward module) of the models trained per training seed
+CONTROL_PREFIX = "fixed_rnd_ff"       # control job names: control__<prefix>_<name>__<size>__s<seed>
 N_TEST_BY_SIZE: Dict[str, int] = {}   # per-size override of N_TEST
 TEST_STRIDE: Dict[str, int] = {}      # use every k-th instance of the sorted test set of that size
 EXPORT_REFERENCES = False             # write results.csv / restart_results.csv of the references and freeze their caches
@@ -187,7 +195,7 @@ def _configure_smoke() -> None:
 def _configure_exp11(smoke: bool = False) -> None:
     """Experiment 11 (see the module docstring); with smoke: 2 small instances, 3k training steps, 2 seeds, on Experiment 10's data."""
     global PREFIX, DATA_ROOT, GENERATED, PROCESSED, QUEUE_DIR, STATUS_PATH, EVENTS_PATH, CACHE_DIR, QUEUE_MANIFEST
-    global EXP11, SMOKE, SIZES, TIMESTEPS, REFERENCE_CHUNKS, EVAL_SHARDS, N_TEST, N_TEST_BY_SIZE, TEST_STRIDE, TRAIN_SEEDS
+    global EXP11, SMOKE, SIZES, TIMESTEPS, REFERENCE_CHUNKS, EVAL_SHARDS, N_TEST, N_TEST_BY_SIZE, TEST_STRIDE, TRAIN_SEEDS, ALT_SEEDS
     global CONTROLS, OPERATOR_LOG_RESTARTS, CONTROL_LOG_RESTARTS, TRAJECTORY_LOG, EXPORT_REFERENCES, MIN_FREE_GB, BASELINE_MODULE
     EXP11 = True
     PREFIX = "exp11" + ("smoke" if smoke else "")
@@ -211,14 +219,66 @@ def _configure_exp11(smoke: bool = False) -> None:
         REFERENCE_CHUNKS = {"small": 2}
         EVAL_SHARDS = {"small": 2}
         TRAIN_SEEDS = {"small": (SEED, SEED + 1)}
+        ALT_SEEDS = {"small": (SEED, SEED + 1)}
         N_TEST = 2
     else:
         DATA_ROOT = REPO / "data" / "exp11"
         GENERATED = DATA_ROOT / "generated"
         PROCESSED = DATA_ROOT / "processed" / "alns"
         TRAIN_SEEDS = {"small": (SEED, SEED + 1, SEED + 2), "medium": (SEED, SEED + 1, SEED + 2), "large": (SEED,)}
+        ALT_SEEDS = dict(TRAIN_SEEDS)  # stage 2: the time-aware reward alns_score_time_v1, same seeds (python scripts/run_exp8_rerun.py --exp11 --alt-sizes small,medium)
         N_TEST_BY_SIZE = {"small": 50, "medium": 50, "large": 10}
         TEST_STRIDE = {"large": 5}
+
+
+def _configure_exp12(smoke: bool = False, validation_tag: str = "") -> None:
+    """Experiment 12 (docs/EXPERIMENTS.md): RL picks an improvement SEQUENCE from a library of 11, destroy + repair fixed to random +
+    first-fit, trained with three reward arms (R1 alns_score_time, R2 + end-of-restart bonus, R3 end-of-restart only), 1M steps, 1 seed per arm
+    first (more with --train-seeds), small and medium (large only with --sizes), evaluated on Experiment 11's test instances against Experiment 11's FROZEN references
+    (no reference is recomputed), with fixed controls for the library sequences Experiment 11 did not cover. Same machine type as Experiment 11."""
+    global EXP12, REF, MAIN_REWARDS, CONTROL_PREFIX, DATA_ROOT, GENERATED, PROCESSED, CACHE_DIR, EXPORT_REFERENCES
+    global PREFIX, QUEUE_DIR, STATUS_PATH, EVENTS_PATH, QUEUE_MANIFEST, CONTROLS, TIMESTEPS, SIZES, TRAIN_SEEDS, VALIDATION, N_TEST_BY_SIZE, TEST_STRIDE
+    _configure_exp11(smoke=smoke)
+    EXP12 = True
+    PREFIX = "exp12" + ("smoke" if smoke else "")
+    QUEUE_DIR = REPO / "logs" / f"{PREFIX}_queue"
+    STATUS_PATH = REPO / f"{PREFIX.upper()}_STATUS.md"
+    EVENTS_PATH = QUEUE_DIR / "events.log"
+    QUEUE_MANIFEST = REPO / "output" / f"{PREFIX}__QUEUE_MANIFEST.json"
+    DATA_ROOT = REPO / "data" / "exp11"               # the same instances as Experiment 11, also for the smoke run
+    GENERATED = DATA_ROOT / "generated"
+    PROCESSED = DATA_ROOT / "processed" / "alns"
+    REF = dict(action="improvement_library_v1", state="features_improvement_v3")
+    MAIN_REWARDS = [("r1", "alns_score_time_v1"), ("r2", "alns_score_time_terminal_v1"), ("r3", "terminal_time_v1")]
+    CONTROL_PREFIX = "fixed_lib"
+    CONTROLS = {s: ("fcr_vnr", "vnr_reloc", "kisialiou_chain") for s in ("small", "medium", "large")}
+    if smoke:
+        CACHE_DIR = REPO / "runs" / "baseline_kisialiou_cache" / f"{PREFIX}_v1"   # tiny references of its own
+    else:
+        CACHE_DIR = REPO / "runs" / "baseline_kisialiou_cache" / "exp11_v1"       # Experiment 11's references, never recomputed
+        EXPORT_REFERENCES = False
+        TIMESTEPS = 1_000_000
+        SIZES = ("medium", "small")                                               # large: --sizes small,medium,large
+        TRAIN_SEEDS = {"small": (SEED,), "medium": (SEED,), "large": (SEED,)}     # 1 seed per arm first; add seeds later: --train-seeds 42,43,44 (resumable)
+    if validation_tag:
+        # development run: train on the usual training instances, judge on data/exp12_validation (a fresh draw of the test design), references of
+        # its own (computed here, under this machine's load), no controls; one prefix per setting so that 200k and 1M steps never share models
+        VALIDATION = True
+        PREFIX = f"exp12val_{validation_tag}"
+        QUEUE_DIR = REPO / "logs" / f"{PREFIX}_queue"
+        STATUS_PATH = REPO / f"{PREFIX.upper()}_STATUS.md"
+        EVENTS_PATH = QUEUE_DIR / "events.log"
+        QUEUE_MANIFEST = REPO / "output" / f"{PREFIX}__QUEUE_MANIFEST.json"
+        DATA_ROOT = REPO / "data" / "exp12_validation"
+        GENERATED = DATA_ROOT / "generated"
+        PROCESSED = DATA_ROOT / "processed" / "alns"
+        CACHE_DIR = REPO / "runs" / "baseline_kisialiou_cache" / "exp12val_v1"
+        EXPORT_REFERENCES = True
+        SIZES = ("small",)
+        N_TEST_BY_SIZE = {"small": 50}
+        TEST_STRIDE = {}
+        CONTROLS = {s: () for s in ("small", "medium", "large")}
+        TIMESTEPS = 200_000
 
 
 def task_env(run_id: str) -> Dict[str, str]:
@@ -479,20 +539,21 @@ def build_tasks(data: Dict[str, SizeData], alt_sizes: List[str], controls: bool)
             continue
 
         # trained models: main (Exp 8 reward) and alt (Exp 9 best reward)
-        variants = [("main", "delta_cost_v9", False, ts) for ts in TRAIN_SEEDS[size]]  # one model per training seed
+        variants = [(axis, reward, False, ts) for axis, reward in MAIN_REWARDS for ts in TRAIN_SEEDS[size]]  # one model per reward arm and training seed
         if size in alt_sizes:
-            variants.append(("alt", "alns_score_time_v1", True, SEED))
+            variants += [("alt", "alns_score_time_v1", True, ts) for ts in ALT_SEEDS.get(size, (SEED,))]
         for axis, reward, optional, tseed in variants:
             jtag = f"{axis}__{reward}__{size}__s{tseed}"
             train_dir = REPO / "output" / f"{PREFIX}__{jtag}__train"
             cmd = _common(size, None, tseed) + ["--action-module", REF["action"], "--state-module", REF["state"],
                                    "--reward-module", reward, "--train-timesteps", str(TIMESTEPS),
                                    "--ent-coef", "0.01", "--run-tag", f"{jtag}__train"]
-            tasks.append(Task("train", f"{jtag}__train", size, TRAIN_MIN[(size, axis)] if not SMOKE else 3, [], optional,
+            tasks.append(Task("train", f"{jtag}__train", size,
+                              TRAIN_MIN[(size, "alt" if axis == "alt" else "main")] * TIMESTEPS / 200_000 if not SMOKE else 3, [], optional,
                               cmd, f"{PREFIX}__{jtag}__train", train_dir,
                               train_dir / "model" / "ppo_rl_improvement_mvp.zip", {"reward": reward}))
             model = train_dir / "model" / "ppo_rl_improvement_mvp.zip"
-            ratio_kind = axis
+            ratio_kind = "alt" if axis == "alt" else "main"
             shard_tags = []
             for si, group in enumerate(balanced_groups([k[i] * eval_ratio(size, sd.visits[i], ratio_kind) / 60
                                                          for i in range(len(k))], EVAL_SHARDS[size])):
@@ -513,7 +574,7 @@ def build_tasks(data: Dict[str, SizeData], alt_sizes: List[str], controls: bool)
 
         # fixed-configuration controls: RL's collapsed triples without RL
         for ctl in (CONTROLS[size] if controls else ()):
-            jtag = f"control__fixed_rnd_ff_{ctl}__{size}__s{EVAL_SEED}"
+            jtag = f"control__{CONTROL_PREFIX}_{ctl}__{size}__s{EVAL_SEED}"
             shard_tags = []
             ckind = "ctrl_reloc" if ctl == "reloc" else "ctrl"
             for si, group in enumerate(balanced_groups([k[i] * eval_ratio(size, sd.visits[i], ckind) / 60
@@ -984,7 +1045,7 @@ def write_status(tasks: List[Task], workers: int) -> None:
         elif phase not in ("done", "failed"):
             remaining += t.minutes
     eta_h = remaining / max(workers, 1) / 60
-    lines = [f"# Experiment {11 if EXP11 else 10} — status ({PREFIX})", "",
+    lines = [f"# Experiment {12 if EXP12 else 11 if EXP11 else 10} — status ({PREFIX})", "",
              f"Updated {datetime.now():%Y-%m-%d %H:%M:%S} · queue running {(time.time() - _started) / 3600:.1f} h · "
              f"**{counts['done']}/{len(tasks)} tasks done**, {counts['run']} running, "
              f"{len(tasks) - sum(counts.values())} queued, {counts['failed']} failed", "",
@@ -1077,8 +1138,10 @@ def schedule(tasks: List[Task], workers: int) -> None:
 
 
 def write_queue_manifest(tasks: List[Task], args: argparse.Namespace, data: Dict[str, SizeData]) -> None:
+    if QUEUE_MANIFEST.exists():  # a later stage (e.g. the second reward) must not overwrite the record of the earlier one
+        QUEUE_MANIFEST.replace(QUEUE_MANIFEST.with_name(f"{QUEUE_MANIFEST.stem}.prev_{datetime.now():%Y%m%d_%H%M%S}.json"))
     manifest = {
-        "kind": "experiment_11_queue" if EXP11 else "experiment_8_rerun_queue", "prefix": PREFIX, "created_at": datetime.now().isoformat(),
+        "kind": "experiment_12_queue" if EXP12 else "experiment_11_queue" if EXP11 else "experiment_8_rerun_queue", "prefix": PREFIX, "created_at": datetime.now().isoformat(),
         "arguments": vars(args), "git": _git(),
         "machine": {"platform": platform.platform(), "python": PY, "cpu_count": os.cpu_count(), "workers": args.workers},
         "protocol": {
@@ -1086,7 +1149,8 @@ def write_queue_manifest(tasks: List[Task], args: argparse.Namespace, data: Dict
             "baseline_action_module": BASELINE_MODULE,
             "constant_load": f"{args.workers} busy processes whenever a reference/evaluation task runs",
             "seed": SEED, "train_seeds": TRAIN_SEEDS, "eval_seed": EVAL_SEED, "train_timesteps": TIMESTEPS, "ent_coef": 0.01,
-            "progress_horizon": 300, "experiment_11": EXP11, "n_test_by_size": N_TEST_BY_SIZE, "test_stride": TEST_STRIDE,
+            "progress_horizon": 300, "experiment_11": EXP11, "experiment_12": EXP12, "action_module": REF["action"],
+            "state_module": REF["state"], "main_rewards": MAIN_REWARDS, "n_test_by_size": N_TEST_BY_SIZE, "test_stride": TEST_STRIDE,
             "export_and_freeze_references": EXPORT_REFERENCES,
             "operator_log_restarts": OPERATOR_LOG_RESTARTS, "n_test_per_size": N_TEST,
             "control_log_restarts": CONTROL_LOG_RESTARTS, "trajectory_log": TRAJECTORY_LOG,
@@ -1178,9 +1242,17 @@ def main() -> None:
                         help="Experiment 11: corrected engine and new cost model on fresh data (data/exp11), 3 training seeds on small/medium, "
                              "FCR and VNR controls, 50/50/10 test instances, capped operator logs + cost traces, frozen references; "
                              "with --smoke: 2 small instances under its own prefix")
+    parser.add_argument("--exp12", action="store_true",
+                        help="Experiment 12: RL picks an improvement sequence from a library of 11 (destroy + repair fixed to random + first-fit), "
+                             "three reward arms, 1M steps, evaluated against Experiment 11's frozen references; with --smoke: 2 small instances")
+    parser.add_argument("--validation", default="", metavar="TAG",
+                        help="with --exp12: development run on data/exp12_validation (small, 1 seed, own references, no controls), prefix exp12val_<TAG>; "
+                             "e.g. --validation 200k, then --validation 1m --train-timesteps 1000000 (the references are shared)")
+    parser.add_argument("--train-timesteps", type=int, default=0, help="PPO training steps of every model (default: the configuration's)")
     parser.add_argument("--sizes", default="", help="restrict to these sizes (comma list), e.g. small,medium")
     parser.add_argument("--train-seeds", default="", help="training seeds of the small and medium models (comma list)")
     parser.add_argument("--large-train-seeds", default="", help="training seeds of the large model (comma list)")
+    parser.add_argument("--alt-seeds", default="", help="training seeds of the second reward's models (all sizes in --alt-sizes; comma list)")
     parser.add_argument("--operator-log-restarts", type=int, default=None,
                         help="per-iteration operator logs only for the first N restarts of every reference/evaluation episode, all sizes "
                              "(default: the per-size tables above). Restart summaries are always complete")
@@ -1191,13 +1263,23 @@ def main() -> None:
     args = parser.parse_args()
     if args.oldpool_ablation:
         _configure_oldpool(smoke=args.smoke)
+    elif args.exp12:
+        _configure_exp12(smoke=args.smoke, validation_tag=args.validation)
     elif args.exp11:
         _configure_exp11(smoke=args.smoke)
     elif args.smoke:
         _configure_smoke()
         args.alt_sizes = args.alt_sizes or "small"
-    global TRAJECTORY_LOG, SIZES
+    global TRAJECTORY_LOG, SIZES, TIMESTEPS
+    if args.validation and not args.exp12:
+        parser.error("--validation belongs to --exp12")
     TRAJECTORY_LOG = TRAJECTORY_LOG or bool(args.trajectory_log)
+    if args.train_timesteps:
+        TIMESTEPS = args.train_timesteps
+    if EXP12 and not SMOKE and not VALIDATION and not (args.list or args.status or args.prepare_data_only) \
+            and not (CACHE_DIR / "frozen" / "FROZEN_MANIFEST.json").exists():
+        parser.error(f"Experiment 12 reuses Experiment 11's frozen references, not found: {CACHE_DIR / 'frozen'} (run Experiment 11 first, "
+                     "on the same machine type)")
     if args.sizes:
         wanted = [s for s in args.sizes.split(",") if s]
         if any(s not in ("small", "medium", "large") for s in wanted):
@@ -1206,6 +1288,9 @@ def main() -> None:
     for key, raw in (("small", args.train_seeds), ("medium", args.train_seeds), ("large", args.large_train_seeds)):
         if raw:
             TRAIN_SEEDS[key] = tuple(int(x) for x in raw.split(",") if x)
+    if args.alt_seeds:
+        for key in ("small", "medium", "large"):
+            ALT_SEEDS[key] = tuple(int(x) for x in args.alt_seeds.split(",") if x)
     for caps, value in ((OPERATOR_LOG_RESTARTS, args.operator_log_restarts), (CONTROL_LOG_RESTARTS, args.control_log_restarts)):
         if value is not None:
             if value < 0:

@@ -896,6 +896,54 @@ held fixed here). RL's edge in Experiments 8–9 was discovering first-fit offli
 and the plain adaptive ALNS is close to Kisialiou in Experiment 10 because it has first-fit. The fair comparison for the paper is against first-fit references; this ablation is the
 rung that shows why. Not explained by it: the policy change from FCR to VNR (see the design note on the fuel-to-charter ratio).
 
+## Experiment 11 — the Experiment 10 queue on the corrected engine and the new cost model (set up 2026-11-11, run on a rented server)
+
+**What changed against Experiment 10:** the engine horizon is the restart length (cooling and aggressive phase as designed), fuel price 13,500 NOK/t, new
+consumption rates in `vessels.csv` (sailing 0.575, waiting/service 0.22 t/h); fresh data under `data/exp11` that is Experiment 10's instances byte for byte
+except `vessels.csv`. Test sets 50 small / 50 medium / 10 large (every 5th of the sorted 50: all five time-window levels, delay factors 1 and 3), 3 training
+seeds per model on small and medium (1 on large), fixed controls FCR (action 29) and VNR (28) on every size, evaluation seed 42, first-fit in the baselines'
+pool as in Experiment 10, operator logs capped at 20 restarts (controls 3) plus a compact cost trace of every restart (`rl/trajectory_log.py`). References are
+computed once and kept: `runs/baseline_kisialiou_cache/exp11_v1/` (merged caches), `frozen/` (read-only copies with SHA-256) and
+`output/exp11__reference__<size>/` (standard result files). Budgets are CPU seconds of THIS machine type under 4 busy processes, so every arm that is to be
+compared with them must run on the same kind of machine with 4 workers (Hetzner CCX33: 4 physical cores, workers pinned to one hardware thread per core,
+`scripts/server/`). Stage 2 adds the time-aware reward `alns_score_time_v1` with 3 seeds on small and medium (`scripts/server/launch_exp11.sh stage2`).
+Queue: `python scripts/run_exp8_rerun.py --exp11`; status `EXP11_STATUS.md`. Offline estimates from Experiment 10's recorded restarts
+(`scripts/simulate_restart_selection.py`): a Kisialiou block plus a cheap-restart tail would reach 1.0041 / 1.0102 / 1.0052 on small / medium / large
+against Kisialiou's 1.0106 / 1.0338 / 1.0071 (the portfolio is the baseline any restart-level RL has to beat).
+
+## Experiment 12 — RL chooses improvement sequences from a library (designed and built 2026-11-11; queued after Experiment 11 stage 2)
+
+**Motivation.** Experiment 9-10: the learned policies mostly play random removal + first-fit insertion; the best one (ALNS score + time on medium) learned
+a state-triggered phase rule, FCR until the cost is about 18.5% below the restart's start (usually one vessel gone) and then VNR, which is Kisialiou's
+"reduce first, then local search" order. Against Kisialiou it reaches the minimum fleet more often (medium 48/50 vs 42/50) and polishes worse (cost at equal
+fleet 1.0072 vs 1.0000). The Experiment 9 win over "the reference" was a missing first-fit in the reference (old-pool ablation), not learning; the fair target
+is Experiment 11's references. The learned destroy/repair choice adds noise, so it is removed.
+
+**Design.** Action space `improvement_library_v1` (`rl/modules/actions.py`): 11 actions = a library of improvement SEQUENCES (none, FCR, VNR, FCR>VNR, VNR>FCR,
+relocation, VNR>relocation, FCR>relocation, swap, relocation>swap, Kisialiou's full 6-step chain), run by the engine after every destroy + repair; destroy
+and repair are fixed to Kisialiou-calibrated random removal + first-fit. The engine gains an optional `improvement_sequence` argument of `execute_iteration`
+(`None` is bit-identical to before; Kisialiou mode rejects it). State `features_improvement_v3` unchanged ("last improvement" = the last operator of the
+sequence). Library "fcr" and "vnr" are exactly Experiment 11's FCR and VNR controls (tests), so only FCR>VNR, VNR>relocation and the Kisialiou chain
+get new fixed controls. Training 1,000,000 steps (about 3,300 episodes, 5x Experiment 10), 1 seed per arm first (decision 2026-11-11; `--train-seeds 42,43,44` adds the others, the queue is resumable).
+
+**Reward arms.** R1 `alns_score_time_v1` (dense, time-aware: the best known); R2 `alns_score_time_terminal_v1` (R1 plus 20 x the fraction the restart's best is
+below its start, paid once at the last step); R3 `terminal_time_v1` (only that end-of-restart reward minus a CPU-time charge). Earlier sparse rewards were the
+worst ones (Experiment 9) and a per-restart terminal signal is weak (effect size about 0.2 between the two good fixed actions: roughly 100-900 episodes per
+pair), so R3 is a test of the end-of-run idea with a smaller action space and more episodes, R2 the expected winner. Weights and step counts are
+hyperparameters to tune on validation instances, never on the test set: `scripts/generate_validation_set.py` writes `data/exp12_validation` (Experiment 11's
+train split, byte-identical; a fresh draw of the same 50-per-size test design with `generate_test_set_v2.py --seed-base 990000`).
+
+**Protocol.** Same test instances, same frozen references and budgets as Experiment 11 (never recomputed), same machine type and 4 pinned workers; queue
+`python scripts/run_exp8_rerun.py --exp12` (refuses to start without Experiment 11's frozen references; large only via `--sizes small,medium,large`);
+on the server `scripts/server/launch_exp11.sh exp12` after stage 2 (it rebuilds the extension first and the preflight runs `tests/test_improvement_library.py`).
+Compare per dataset against Experiment 11's references and fixed controls with one named denominator; the model (seed) is the replication unit.
+
+**Built and tested (Mac, scratch extension):** engine hook, action space, environment wiring, both reward arms (`tests/test_improvement_library.py`, 11 tests;
+all 29 project tests pass), validation set, queue configuration, `--exp12 --smoke` (35/35 tasks, about 4 minutes). **Open:** tune reward weights and the
+number of steps on the validation set; a fixed random-favouring destroy mixture and the engine roulette as ablations of the fixed pair; a library with
+intensity levels; an autoregressive sequence builder (`improvement_chain_v2` failed by chaining one idempotent operator: needs masks for no-change repeats, a
+stop action charged for time, one reward per sequence and a warm start from the library).
+
 ## Historical experiments (pre-refactor)
 
 Earlier experiments ran with single non-parameterized operators. Bugs fixed

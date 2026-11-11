@@ -503,7 +503,8 @@ impl RustALNSInterface {
         destroy_operator_idx=None,
         repair_operator_idx=None,
         improvement_operator_idx=None,
-        mode=None
+        mode=None,
+        improvement_sequence=None
     ))]
     fn execute_iteration(
         &mut self,
@@ -513,6 +514,7 @@ impl RustALNSInterface {
         repair_operator_idx: Option<usize>,
         improvement_operator_idx: Option<usize>,
         mode: Option<&str>,
+        improvement_sequence: Option<Vec<usize>>,
     ) -> PyResult<PyObject> {
         let engine = self
             .engine
@@ -541,8 +543,15 @@ impl RustALNSInterface {
             }
         };
 
+        // `improvement_sequence` (optional, any length, [] = no improvement) replaces the single improvement operator
+        // in baseline / reinforcement-learning mode; None keeps the previous behaviour exactly.
         let metrics = engine
-            .run_iteration(run_mode, iteration, improvement_operator_idx)
+            .run_iteration_with_sequence(
+                run_mode,
+                iteration,
+                improvement_operator_idx,
+                improvement_sequence.as_deref(),
+            )
             .map_err(|e| PyRuntimeError::new_err(e))?;
         metrics_to_pydict(py, &metrics)
     }

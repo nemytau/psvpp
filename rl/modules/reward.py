@@ -525,3 +525,62 @@ class BestGainReward(BaseRewardFunction):
         best = float(result.get("best_cost", prev_best))
         gain = (float(prev_best) - best) / float(prev_best) * 100.0
         return float(np.clip(gain, 0.0, 20.0))
+
+
+# ----------------------------------------------------------------------------- Experiment 12: end-of-restart rewards
+# The evaluation scores the best cost found within a CPU budget, so what counts about a restart is how far its best solution
+# got and how much CPU time that took. These two arms add / use a reward given ONCE, at the last iteration of the restart.
+# The constants are hyperparameters, tuned on the validation instances (never on the test set).
+def _is_last_step(env: Any) -> bool:
+    """compute() runs before the environment increments its iteration counter, so this is the restart's final step."""
+    return int(getattr(env, "iteration", 0)) + 1 >= int(getattr(env, "max_iterations", 1))
+
+
+def _restart_gain(result: Dict[str, Any], env: Any) -> float:
+    """Fraction by which the restart's best solution is cheaper than its constructive start (0 if none)."""
+    initial = float(getattr(env, "initial_cost", 0.0) or 0.0)
+    if initial <= 0.0:
+        return 0.0
+    return max(0.0, (initial - float(result.get("best_cost", initial))) / initial)
+
+
+def _restart_search_ms(env: Any) -> float:
+    """Search CPU time of the restart so far in milliseconds (the constructive start excluded)."""
+    return max(0.0, float(getattr(env, "search_cpu_ns", 0)) - float(getattr(env, "_init_search_cpu_ns", 0))) / 1e6
+
+
+@register_reward("alns_score_time_terminal_v1")
+class AlnsScoreTimeTerminalReward(AlnsScoreTimeReward):
+    """Experiment 12, arm R2: alns_score_time_v1 per step, plus a bonus at the restart's last step proportional to how far the
+    restart's best solution got (TERMINAL_WEIGHT x the fraction below the start cost: 30% gives +6, against a per-step score of
+    at most 1). Keeps the dense, time-aware signal that taught the reduce-then-polish rule and adds the signal for the polish."""
+
+    version = "alns-score-time-terminal-1.0"
+
+    TERMINAL_WEIGHT = 20.0
+
+    def compute(self, result: Dict[str, Any], env: Any) -> float:
+        reward = super().compute(result, env)
+        if _is_last_step(env):
+            reward += self.TERMINAL_WEIGHT * _restart_gain(result, env)
+        return float(reward)
+
+
+@register_reward("terminal_time_v1")
+class TerminalTimeReward(BaseRewardFunction):
+    """Experiment 12, arm R3: ONE reward per restart, at its last step, nothing before it:
+    TERMINAL_WEIGHT x (fraction the restart's best solution is below its start cost) minus a charge for the restart's search CPU
+    time (0.002 per ms, capped at MAX_TIME_PENALTY, the per-ms rate of alns_score_time_v1). Tests whether the end-of-restart
+    signal alone can teach the policy, now with 11 actions and several times more episodes than Experiment 9-10."""
+
+    version = "terminal-time-1.0"
+
+    TERMINAL_WEIGHT = 20.0
+    TIME_PENALTY_PER_MS = 0.002
+    MAX_TIME_PENALTY = 10.0
+
+    def compute(self, result: Dict[str, Any], env: Any) -> float:
+        if not _is_last_step(env):
+            return 0.0
+        charge = min(self.TIME_PENALTY_PER_MS * _restart_search_ms(env), self.MAX_TIME_PENALTY)
+        return float(self.TERMINAL_WEIGHT * _restart_gain(result, env) - charge)

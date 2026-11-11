@@ -1074,3 +1074,102 @@ class OperatorPairMappedActionSpace(BaseActionSpace):
 
     def sample(self) -> int:
         return int(self._inner.sample())
+
+
+# ----------------------------------------------------------------------------- Experiment 12: improvement library
+_FCR = "fleet_and_cost_reduction_kisialiou_v1"  # lambda_max = 35 (Kisialiou et al. 2018, Table 1)
+_VNR = "voyage_number_reduction_v1"
+_RELOC = "deep_relocation_v10"                  # unlimited, run to convergence
+_SWAP = "deep_swap_v10"                         # unlimited, run to convergence
+
+# (label, improvement operators applied in this order after every destroy + repair). Action id = position in this tuple.
+IMPROVEMENT_LIBRARY_V1 = (
+    ("none", ()),
+    ("fcr", (_FCR,)),
+    ("vnr", (_VNR,)),
+    ("fcr>vnr", (_FCR, _VNR)),
+    ("vnr>fcr", (_VNR, _FCR)),
+    ("reloc", (_RELOC,)),
+    ("vnr>reloc", (_VNR, _RELOC)),
+    ("fcr>reloc", (_FCR, _RELOC)),
+    ("swap", (_SWAP,)),
+    ("reloc>swap", (_RELOC, _SWAP)),
+    ("kisialiou_chain", (_VNR, _FCR, _RELOC, _FCR, _SWAP, _FCR)),  # Kisialiou's fixed 6-step sequence, one option among others
+)
+
+
+@register_action("improvement_library_v1")
+class ImprovementLibraryV1ActionSpace(BaseActionSpace):
+    """Experiment 12: RL picks an improvement SEQUENCE from a library; destroy and repair are fixed.
+
+    Destroy = Kisialiou-calibrated random visit removal, repair = first-fit insertion (what the learned policies of
+    Experiments 9-10 played almost all the time, and the strongest fixed pair known), so the only decision is which
+    sequence of improvement operators follows the destroy+repair of this iteration, and therefore when to reduce, when to
+    polish and when to do nothing. 11 actions (`IMPROVEMENT_LIBRARY_V1`), i.e. 4x fewer than op_triple_v2.
+
+    The engine runs the whole sequence in one iteration (`execute_iteration(improvement_sequence=...)`); the environment asks
+    `sequence_for(action_idx)` for it. `id_to_action` still returns a triple for the code that expects one: the fixed
+    destroy and repair and the LAST operator of the sequence as the improvement index (None for "none"), which keeps the
+    state features ("last used improvement family") and the logs working.
+    """
+
+    version = "1.0"
+
+    def __init__(
+        self,
+        destroy_operators: Sequence[str],
+        repair_operators: Sequence[str],
+        improvement_operators: Optional[Sequence[str]] = None,
+        size_bucket: str = "large",
+    ) -> None:
+        d_all, r_all, i_all = list(destroy_operators), list(repair_operators), list(improvement_operators or [])
+        selected_destroy, _ = _base_destroy_repair(d_all, r_all, size_bucket=size_bucket)
+        random_destroy = _first(selected_destroy, "random_visit_removal_kisialiou_")
+        first_fit = _first(r_all, "first_fit_insertion_v1")
+        if random_destroy is None or first_fit is None:
+            raise ValueError("improvement_library_v1 needs the Kisialiou random visit removal and first_fit_insertion_v1")
+        missing = sorted({n for _, names in IMPROVEMENT_LIBRARY_V1 for n in names if n not in i_all})
+        if missing:
+            raise ValueError(f"improvement operators missing in the engine: {missing}")
+
+        self.destroy_operators = [random_destroy]
+        self.repair_operators = [first_fit]
+        self.improvement_operators = [n for n in _BASE_IMPROVEMENTS if n in i_all]
+        self._destroy_engine = d_all.index(random_destroy)
+        self._repair_engine = r_all.index(first_fit)
+        self.labels = [label for label, _ in IMPROVEMENT_LIBRARY_V1]
+        self._sequences = [tuple(i_all.index(n) for n in names) for _, names in IMPROVEMENT_LIBRARY_V1]
+        self._space = spaces.Discrete(len(self._sequences))
+
+    def gym_space(self) -> spaces.Discrete:
+        return self._space
+
+    def n(self) -> int:
+        return int(self._space.n)
+
+    def sequence_for(self, action_idx: int) -> list:
+        """Engine indices of the improvement operators to run after this iteration's destroy + repair."""
+        if not self._space.contains(int(action_idx)):
+            raise ValueError(f"Action index {action_idx} out of range [0, {self._space.n})")
+        return list(self._sequences[int(action_idx)])
+
+    def id_to_action(self, action_idx: int) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+        sequence = self.sequence_for(action_idx)
+        return self._destroy_engine, self._repair_engine, (sequence[-1] if sequence else None)
+
+    def action_to_id(
+        self,
+        destroy_idx: Optional[int],
+        repair_idx: Optional[int],
+        improvement_idx: Optional[int] = None,
+    ) -> int:
+        """The library entry that consists of exactly the one operator `improvement_idx` (or "none")."""
+        if destroy_idx != self._destroy_engine or repair_idx != self._repair_engine:
+            raise ValueError("improvement_library_v1 only plays its fixed destroy + repair pair")
+        wanted = () if improvement_idx is None else (int(improvement_idx),)
+        if wanted not in self._sequences:
+            raise ValueError(f"no single-operator library entry for improvement index {improvement_idx}")
+        return self._sequences.index(wanted)
+
+    def sample(self) -> int:
+        return int(self._space.sample())
