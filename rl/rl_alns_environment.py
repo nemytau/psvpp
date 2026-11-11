@@ -17,7 +17,7 @@ import numpy as np
 import rust_alns_py
 from gymnasium import spaces
 
-from rl import cost_model
+from rl import cost_model, trajectory_log
 from rl.instance_stats import get_instance_statistics
 from rl.modules.actions import ImprovementChainActionSpace
 from rl.registries import (
@@ -291,6 +291,15 @@ class ALNSEnvironment(gym.Env):
             stable_filename=bool(operator_logging_stable_filename),
         )
         self.operator_logging_future_window = max(0, int(operator_logging_future_window))
+        # Compact cost trace of this restart (rl/trajectory_log.py): written by close() when PSVPP_TRAJECTORY_LOG=1, for restarts
+        # that identify themselves (mode label, size, dataset, restart id) and a log directory -- the evaluation / reference runners.
+        self._trajectory_path = (
+            trajectory_log.trajectory_path(logging_dir, operator_logging_mode_label, operator_logging_size, operator_logging_dataset_name)
+            if trajectory_log.enabled() and operator_logging_dir and operator_logging_restart_id is not None
+            else None
+        )
+        self._trajectory_restart_id = operator_logging_restart_id
+        self._trajectory_written = False
         self._operator_log_pending: Deque[Dict[str, Any]] = deque()
         self._episode_counter = 0
         self._current_episode_id: Optional[int] = None
@@ -540,6 +549,7 @@ class ALNSEnvironment(gym.Env):
         # Reset episode state
         self.iteration = 0
         self.episode_history = []
+        self._trajectory_written = False
         self.best_improvement_pct = 0.0
         self.total_improvement_pct = 0.0
         self.best_improvement_abs = 0.0
@@ -1266,8 +1276,23 @@ class ALNSEnvironment(gym.Env):
             )
         return None
     
+    def _write_trajectory(self) -> None:
+        """Append this restart's compact cost trace (once per episode); a failure must not kill a long run."""
+        if self._trajectory_path is None or self._trajectory_written or not self.episode_history:
+            return
+        self._trajectory_written = True
+        try:
+            record = trajectory_log.build_record(
+                self._trajectory_restart_id, self.initial_cost, self.episode_history, getattr(self, "_init_search_cpu_ns", 0)
+            )
+            trajectory_log.append_restart(self._trajectory_path, record)
+        except Exception as exc:  # noqa: BLE001 - losing a trace is better than losing hours of search
+            LOGGER.warning("%s Trajectory log not written (%s): %s", LOG_PREFIX, self._trajectory_path, exc)
+            print(f"WARNING: trajectory log not written ({self._trajectory_path}): {exc}", flush=True)
+
     def close(self) -> None:
         """Clean up environment resources."""
+        self._write_trajectory()
         if self.operator_logging_enabled:
             final_best = self.last_best_cost if self.last_best_cost is not None else 0.0
             self._update_operator_log_future_metrics(final_best, finalize=True)

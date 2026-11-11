@@ -14,4 +14,5 @@ gymnasium==1.0.0
 cloudpickle==3.1.1
 psutil==5.9.0
 rich==14.1.0
+tensorboard==2.20.0   # PPO training writes its logs through SB3's logger (configure(..., ["stdout", "csv", "tensorboard"])); no direct import
 maturin==1.8.6

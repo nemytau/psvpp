@@ -40,6 +40,15 @@ Engine horizon: Experiment 10 ran 300-iteration restarts against an engine horiz
 Since 2026-11-03 the horizon is the restart length by default, so a new run of this queue is NOT comparable with Experiment 10;
 the old-pool ablation sets PSVPP_ENGINE_HORIZON=1000 to stay comparable.
 
+Experiment 11 (--exp11, 2026-11-11): the same queue on the main line, i.e. with the corrected engine horizon (restart length), the
+market fuel price (13,500 NOK/t) and the new consumption rates of newly generated datasets (sailing 0.575, waiting/service 0.22 t/h),
+on freshly generated data (data/exp11). Differences to Experiment 10: 3 training seeds per model on small and medium (1 on large),
+fixed controls FCR and VNR on every size, no second reward, 50 / 50 / 10 test instances (large: every 5th of the sorted 50, which
+covers all five time-window levels), operator logs capped (20 restarts; controls 3) with a compact cost trace of every restart, and
+every reference result exported and frozen (frozen/ next to the cache, with SHA-256) so that it is never computed twice.
+Everything of one experiment must run on ONE machine with a constant worker count (CPU-time budgets); on a server use
+scripts/server/pin.sh. `--exp11 --smoke` is the tiny end-to-end check of this configuration (2 small instances, 2 seeds).
+
 Old-pool ablation (--oldpool-ablation, 2026-11-03): only the reference chunks, with the baselines'
 ORIGINAL repair pool (--baseline-action-module adaptive_weighted_v1, no first-fit), on Experiment 10's own
 150 test instances, engine, cost model, budget definition and 4-process load. It isolates what
@@ -84,7 +93,7 @@ BASELINE_MODULE = "adaptive_weighted_v2"
 REF = dict(action="op_triple_v2", state="features_improvement_v3")
 # op_triple_v2 index = d*16 + r*4 + i; d (shaw, random, worst), r (greedy, regret2, regret3,
 # first-fit), i (VNR, FCR, relocation, swap): the triples Exp 8/9 policies collapsed to.
-FIXED_TRIPLES = {"fcr": 29, "reloc": 30}
+FIXED_TRIPLES = {"fcr": 29, "reloc": 30, "vnr": 28}
 CONTROLS = {"small": ("fcr", "reloc"), "medium": ("fcr",), "large": ("fcr",)}
 REFERENCE_CHUNKS = {"small": 2, "medium": 5, "large": 12}
 EVAL_SHARDS = {"small": 1, "medium": 3, "large": 6}
@@ -95,7 +104,18 @@ OPERATOR_LOG_RESTARTS = {"small": None, "medium": None, "large": None}
 # Fixed-configuration controls play one triple forever, so their per-iteration rows carry no
 # information beyond the first restarts; the restart summaries are complete.
 CONTROL_LOG_RESTARTS = {"small": None, "medium": 20, "large": 20}
+# --operator-log-restarts N / --control-log-restarts N override both dicts for every size (server runs: 20 and 3).
+# --trajectory-log additionally keeps a compact cost trace of EVERY restart (rl/trajectory_log.py, ~2 KB per restart),
+# so capping the per-iteration rows no longer loses the search trajectories.
+TRAJECTORY_LOG = False
 N_TEST = 50
+# Experiment 11 structure (defaults reproduce Experiment 10's: one seed, all N_TEST instances, every instance).
+EXP11 = False
+EVAL_SEED = SEED          # evaluation seed of every task = the seed in the keys of the reference caches
+TRAIN_SEEDS = {"small": (SEED,), "medium": (SEED,), "large": (SEED,)}  # one trained model per seed (the model is the replication unit)
+N_TEST_BY_SIZE: Dict[str, int] = {}   # per-size override of N_TEST
+TEST_STRIDE: Dict[str, int] = {}      # use every k-th instance of the sorted test set of that size
+EXPORT_REFERENCES = False             # write results.csv / restart_results.csv of the references and freeze their caches
 
 # ----------------------------------------------------------------------------- paths / config
 PREFIX = "rerun26"
@@ -164,6 +184,43 @@ def _configure_smoke() -> None:
     N_TEST = 2
 
 
+def _configure_exp11(smoke: bool = False) -> None:
+    """Experiment 11 (see the module docstring); with smoke: 2 small instances, 3k training steps, 2 seeds, on Experiment 10's data."""
+    global PREFIX, DATA_ROOT, GENERATED, PROCESSED, QUEUE_DIR, STATUS_PATH, EVENTS_PATH, CACHE_DIR, QUEUE_MANIFEST
+    global EXP11, SMOKE, SIZES, TIMESTEPS, REFERENCE_CHUNKS, EVAL_SHARDS, N_TEST, N_TEST_BY_SIZE, TEST_STRIDE, TRAIN_SEEDS
+    global CONTROLS, OPERATOR_LOG_RESTARTS, CONTROL_LOG_RESTARTS, TRAJECTORY_LOG, EXPORT_REFERENCES, MIN_FREE_GB, BASELINE_MODULE
+    EXP11 = True
+    PREFIX = "exp11" + ("smoke" if smoke else "")
+    QUEUE_DIR = REPO / "logs" / f"{PREFIX}_queue"
+    STATUS_PATH = REPO / f"{PREFIX.upper()}_STATUS.md"
+    EVENTS_PATH = QUEUE_DIR / "events.log"
+    CACHE_DIR = REPO / "runs" / "baseline_kisialiou_cache" / f"{PREFIX}_v1"
+    QUEUE_MANIFEST = REPO / "output" / f"{PREFIX}__QUEUE_MANIFEST.json"
+    BASELINE_MODULE = "adaptive_weighted_v2"          # first-fit in the baselines' pool, as in Experiment 10
+    EXPORT_REFERENCES = True
+    TRAJECTORY_LOG = True
+    MIN_FREE_GB = 20.0                                # a rented server's disk, not the 120 GB guard of the SSD
+    all_sizes = ("small", "medium", "large")
+    CONTROLS = {s: ("fcr", "vnr") for s in all_sizes}
+    OPERATOR_LOG_RESTARTS = {s: 20 for s in all_sizes}
+    CONTROL_LOG_RESTARTS = {s: 3 for s in all_sizes}
+    if smoke:
+        SMOKE = True
+        SIZES = ("small",)
+        TIMESTEPS = 3_000
+        REFERENCE_CHUNKS = {"small": 2}
+        EVAL_SHARDS = {"small": 2}
+        TRAIN_SEEDS = {"small": (SEED, SEED + 1)}
+        N_TEST = 2
+    else:
+        DATA_ROOT = REPO / "data" / "exp11"
+        GENERATED = DATA_ROOT / "generated"
+        PROCESSED = DATA_ROOT / "processed" / "alns"
+        TRAIN_SEEDS = {"small": (SEED, SEED + 1, SEED + 2), "medium": (SEED, SEED + 1, SEED + 2), "large": (SEED,)}
+        N_TEST_BY_SIZE = {"small": 50, "medium": 50, "large": 10}
+        TEST_STRIDE = {"large": 5}
+
+
 def task_env(run_id: str) -> Dict[str, str]:
     return dict(
         os.environ,
@@ -174,6 +231,7 @@ def task_env(run_id: str) -> Dict[str, str]:
         PSVPP_GENERATED_ROOT=str(GENERATED),
         PSVPP_PROCESSED_ROOT=str(PROCESSED),
         **({"PSVPP_ENGINE_HORIZON": LEGACY_ENGINE_HORIZON, "PSVPP_FUEL_PRICE": LEGACY_FUEL_PRICE} if REFS_ONLY else {}),
+        **({"PSVPP_TRAJECTORY_LOG": "1"} if TRAJECTORY_LOG else {}),
     )
 
 
@@ -217,8 +275,9 @@ def eval_ratio(size: str, visits: int, kind: str) -> float:
 @dataclass
 class SizeData:
     size: str
-    names: List[str]          # test instance directory names (sorted, = index order)
+    names: List[str]          # test instance directory names of this run (sorted)
     visits: List[int]
+    orig: List[int] = field(default_factory=list)  # position of each name in the full sorted test set (what --dataset-indices takes)
 
     def predicted_k(self) -> List[float]:
         return [predicted_kisialiou_seconds(self.size, v) for v in self.visits]
@@ -249,12 +308,14 @@ def ensure_data() -> Dict[str, SizeData]:
         _generate_data()
     data: Dict[str, SizeData] = {}
     for size in SIZES:
-        names = sorted(d.name for d in (PROCESSED / size / "test").iterdir() if d.is_dir())[:N_TEST]
+        all_names = sorted(d.name for d in (PROCESSED / size / "test").iterdir() if d.is_dir())
+        orig = list(range(0, len(all_names), TEST_STRIDE.get(size, 1)))[:N_TEST_BY_SIZE.get(size, N_TEST)]
+        names = [all_names[i] for i in orig]
         visits = []
         for name in names:
             with open(PROCESSED / size / "test" / name / "installations.csv", newline="") as handle:
                 visits.append(sum(int(r["visit_frequency"]) for r in csv.DictReader(handle)))
-        data[size] = SizeData(size, names, visits)
+        data[size] = SizeData(size, names, visits, orig)
     return data
 
 
@@ -365,12 +426,14 @@ class Task:
         return bool(self.done_file and self.done_file.exists())
 
 
-def _common(size: str, indices: Optional[List[int]] = None) -> List[str]:
+def _common(size: str, indices: Optional[List[int]] = None, train_seed: int = SEED) -> List[str]:
+    """Shared command line. `indices` are positions in the full sorted test set (SizeData.orig), `train_seed` the model's seed;
+    the evaluation seed is always EVAL_SEED, the seed in the keys of the reference caches."""
     cmd = [PY, "scripts/run_experiment_rl_improvement_mvp.py", "--sizes", size,
-           "--eval-seeds", str(SEED), "--max-iterations", "300", "--seed", str(SEED),
+           "--eval-seeds", str(EVAL_SEED), "--max-iterations", "300", "--seed", str(train_seed),
            "--baseline-action-module", BASELINE_MODULE, "--force-overwrite"]
     if indices is None:
-        cmd += ["--datasets-per-size", str(N_TEST)]
+        cmd += ["--datasets-per-size", str(N_TEST_BY_SIZE.get(size, N_TEST))]
     else:
         cmd += ["--dataset-indices", ",".join(str(i) for i in indices)]
     return cmd
@@ -395,14 +458,17 @@ def build_tasks(data: Dict[str, SizeData], alt_sizes: List[str], controls: bool)
         k = sd.predicted_k()
         cap = OPERATOR_LOG_RESTARTS[size]
         cap_args = ["--operator-log-restarts", str(cap)] if cap is not None else []
-        merged_cache = CACHE_DIR / f"cache_{size}_seed{SEED}.json"
+        merged_cache = CACHE_DIR / f"cache_{size}_seed{EVAL_SEED}.json"
+
+        def orig(group: List[int], sd: SizeData = sd) -> List[int]:
+            return [sd.orig[i] for i in group]
 
         # reference chunks (Kisialiou + adaptive baseline)
         ref_tags = []
         for ci, group in enumerate(balanced_groups([x * REF_RATIO[size] / 60 for x in k], REFERENCE_CHUNKS[size])):
             tag = f"reference__{size}__c{ci + 1:02d}"
             part = CACHE_DIR / f"{size}_part{ci + 1:02d}.json"
-            cmd = _common(size, group) + ["--baseline-kisialiou-only", "--baseline-kisialiou-cache", str(part),
+            cmd = _common(size, orig(group)) + ["--baseline-kisialiou-only", "--baseline-kisialiou-cache", str(part),
                                           "--run-tag", tag] + cap_args
             minutes = observed.get(tag, sum(k[i] * REF_RATIO[size] for i in group) / 60)
             tasks.append(Task("ref", tag, size, minutes, [], False, cmd,
@@ -413,13 +479,13 @@ def build_tasks(data: Dict[str, SizeData], alt_sizes: List[str], controls: bool)
             continue
 
         # trained models: main (Exp 8 reward) and alt (Exp 9 best reward)
-        variants = [("main", "delta_cost_v9", False)]
+        variants = [("main", "delta_cost_v9", False, ts) for ts in TRAIN_SEEDS[size]]  # one model per training seed
         if size in alt_sizes:
-            variants.append(("alt", "alns_score_time_v1", True))
-        for axis, reward, optional in variants:
-            jtag = f"{axis}__{reward}__{size}__s{SEED}"
+            variants.append(("alt", "alns_score_time_v1", True, SEED))
+        for axis, reward, optional, tseed in variants:
+            jtag = f"{axis}__{reward}__{size}__s{tseed}"
             train_dir = REPO / "output" / f"{PREFIX}__{jtag}__train"
-            cmd = _common(size) + ["--action-module", REF["action"], "--state-module", REF["state"],
+            cmd = _common(size, None, tseed) + ["--action-module", REF["action"], "--state-module", REF["state"],
                                    "--reward-module", reward, "--train-timesteps", str(TIMESTEPS),
                                    "--ent-coef", "0.01", "--run-tag", f"{jtag}__train"]
             tasks.append(Task("train", f"{jtag}__train", size, TRAIN_MIN[(size, axis)] if not SMOKE else 3, [], optional,
@@ -432,7 +498,7 @@ def build_tasks(data: Dict[str, SizeData], alt_sizes: List[str], controls: bool)
                                                          for i in range(len(k))], EVAL_SHARDS[size])):
                 stag = f"{jtag}__sh{si + 1:02d}"
                 sdir = REPO / "output" / f"{PREFIX}__{stag}"
-                cmd = _common(size, group) + ["--action-module", REF["action"], "--state-module", REF["state"],
+                cmd = _common(size, orig(group), tseed) + ["--action-module", REF["action"], "--state-module", REF["state"],
                                               "--reward-module", reward, "--run-eval", "--resume", "--skip-cache-copy",
                                               "--baseline-kisialiou-cache", str(merged_cache), "--skip-training",
                                               "--model-path", str(model), "--run-tag", stag] + cap_args
@@ -447,14 +513,14 @@ def build_tasks(data: Dict[str, SizeData], alt_sizes: List[str], controls: bool)
 
         # fixed-configuration controls: RL's collapsed triples without RL
         for ctl in (CONTROLS[size] if controls else ()):
-            jtag = f"control__fixed_rnd_ff_{ctl}__{size}__s{SEED}"
+            jtag = f"control__fixed_rnd_ff_{ctl}__{size}__s{EVAL_SEED}"
             shard_tags = []
             ckind = "ctrl_reloc" if ctl == "reloc" else "ctrl"
             for si, group in enumerate(balanced_groups([k[i] * eval_ratio(size, sd.visits[i], ckind) / 60
                                                          for i in range(len(k))], EVAL_SHARDS[size])):
                 stag = f"{jtag}__sh{si + 1:02d}"
                 sdir = REPO / "output" / f"{PREFIX}__{stag}"
-                cmd = _common(size, group) + ["--action-module", REF["action"], "--state-module", REF["state"],
+                cmd = _common(size, orig(group)) + ["--action-module", REF["action"], "--state-module", REF["state"],
                                               "--reward-module", "delta_cost_v9", "--run-eval", "--resume", "--skip-cache-copy",
                                               "--baseline-kisialiou-cache", str(merged_cache), "--policy", "fixed",
                                               "--fixed-action", str(FIXED_TRIPLES[ctl]), "--run-tag", stag,
@@ -486,8 +552,17 @@ def _event(text: str) -> None:
 def _git() -> Dict:
     def run(*args: str) -> str:
         return subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True).stdout.strip()
-    return {"commit": run("rev-parse", "HEAD"), "branch": run("rev-parse", "--abbrev-ref", "HEAD"),
+    info = {"commit": run("rev-parse", "HEAD"), "branch": run("rev-parse", "--abbrev-ref", "HEAD"),
             "status_porcelain": run("status", "--porcelain").splitlines()}
+    deployed = REPO / "GIT_COMMIT"  # a server copy has no .git: scripts/server/deploy.sh writes this file next to the sources
+    if not info["commit"] and deployed.exists():
+        lines = deployed.read_text().splitlines()
+        match = re.match(r"commit: (\w+) \((.*)\)", lines[0]) if lines else None
+        if match:
+            info["commit"], info["branch"] = match.group(1), match.group(2)
+        info["status_porcelain"] = lines[lines.index("uncommitted changes:") + 1:] if "uncommitted changes:" in lines else []
+        info["source"] = "GIT_COMMIT file of a deployed copy (no .git)"
+    return info
 
 
 def _set(name: str, **kw) -> None:
@@ -563,13 +638,62 @@ def merge_reference(size: str, tasks: List[Task]) -> None:
             merged_instances = len(merged)
     if merged_instances is not None:
         _event(f"REFERENCE {size} merged: {merged_instances} instances -> {target}")
-    if REFS_ONLY:
+    if REFS_ONLY or EXPORT_REFERENCES:
         with _export_lock:
             if not (REPO / "output" / f"{PREFIX}__reference__{size}" / "summary.json").exists():
                 try:
                     export_reference_results(size, json.loads(target.read_text()), chunks)
                 except Exception as exc:  # noqa: BLE001 -- the merged cache is the source of truth; never fail the task over the export
                     _event(f"FAIL  export of {size} reference results: {exc!r}")
+            if EXPORT_REFERENCES:
+                try:
+                    freeze_reference(size, target)
+                except Exception as exc:  # noqa: BLE001
+                    _event(f"FAIL  freezing the {size} reference cache: {exc!r}")
+
+
+def freeze_reference(size: str, target: Path) -> None:
+    """Pristine read-only copy of a merged reference cache plus its SHA-256 and provenance, in frozen/ next to the cache.
+
+    The evaluation tasks read the merged cache in place; the frozen copy (made before any evaluation starts, since they depend
+    on the references) is what later experiments and the thesis refer to, and a difference to the merged cache shows an
+    accidental change (checked at the end of the queue). The reference results are the budget of every instance: with the same
+    data, machine type and engine they never need to be computed again."""
+    frozen = CACHE_DIR / "frozen"
+    frozen.mkdir(parents=True, exist_ok=True)
+    copy = frozen / target.name
+    manifest_path = frozen / "FROZEN_MANIFEST.json"
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
+    if copy.exists() and target.name in manifest:
+        return
+    if copy.exists():
+        copy.chmod(0o644)
+    shutil.copy2(target, copy)
+    content = json.loads(copy.read_text())
+    manifest[target.name] = {
+        "size": size, "instances": len(content), "eval_seed": EVAL_SEED, "baseline_action_module": BASELINE_MODULE,
+        "sha256": hashlib.sha256(copy.read_bytes()).hexdigest(), "frozen_at": datetime.now().isoformat(timespec="seconds"),
+        "machine": {"platform": platform.platform(), "cpu_count": os.cpu_count()}, "git_commit": _git()["commit"],
+        "note": "budget of every instance = search CPU seconds of Kisialiou's reference run on THIS machine type under "
+                f"{PREFIX}'s constant load; reuse only with the same data, engine and a comparable machine",
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    copy.chmod(0o444)
+    _event(f"FROZEN {size}: {copy} (sha256 {manifest[target.name]['sha256'][:16]}..., {len(content)} instances)")
+
+
+def check_frozen_references() -> None:
+    """End of the queue: the caches the evaluations read must still equal the frozen copies."""
+    manifest_path = CACHE_DIR / "frozen" / "FROZEN_MANIFEST.json"
+    if not manifest_path.exists():
+        return
+    for name in json.loads(manifest_path.read_text()):
+        live, frozen = CACHE_DIR / name, CACHE_DIR / "frozen" / name
+        try:
+            same = json.loads(live.read_text()) == json.loads(frozen.read_text())
+        except (OSError, ValueError):
+            same = False
+        _event(f"REFERENCE CHECK {name}: {'identical to the frozen copy' if same else 'DIFFERS from the frozen copy -- use frozen/'}")
 
 
 def export_reference_results(size: str, merged: Dict[str, object], chunks: List[Task]) -> None:
@@ -626,7 +750,7 @@ def export_reference_results(size: str, merged: Dict[str, object], chunks: List[
                           "command": m.get("command"), "created_at": m.get("created_at"),
                           "finished_at": m.get("finished_at"), "instances": c.meta["instances"]})
     (out / "run_manifest.json").write_text(json.dumps({
-        "kind": "merged_reference_oldpool_ablation", "size": size, "created_at": datetime.now().isoformat(),
+        "kind": "merged_reference_oldpool_ablation" if REFS_ONLY else "merged_reference", "size": size, "created_at": datetime.now().isoformat(),
         "baseline_action_module": BASELINE_MODULE, "rows": len(rows), "instances": len(merged),
         "merged_cache": chunks[0].meta["merged_cache"], "chunks": manifests, "git": _git()}, indent=2))
     _event(f"EXPORT {size}: {len(rows)} result rows, {len(restart_rows)} restart rows -> {out}")
@@ -860,7 +984,7 @@ def write_status(tasks: List[Task], workers: int) -> None:
         elif phase not in ("done", "failed"):
             remaining += t.minutes
     eta_h = remaining / max(workers, 1) / 60
-    lines = [f"# Experiment 10 — status ({PREFIX})", "",
+    lines = [f"# Experiment {11 if EXP11 else 10} — status ({PREFIX})", "",
              f"Updated {datetime.now():%Y-%m-%d %H:%M:%S} · queue running {(time.time() - _started) / 3600:.1f} h · "
              f"**{counts['done']}/{len(tasks)} tasks done**, {counts['run']} running, "
              f"{len(tasks) - sum(counts.values())} queued, {counts['failed']} failed", "",
@@ -954,15 +1078,18 @@ def schedule(tasks: List[Task], workers: int) -> None:
 
 def write_queue_manifest(tasks: List[Task], args: argparse.Namespace, data: Dict[str, SizeData]) -> None:
     manifest = {
-        "kind": "experiment_8_rerun_queue", "prefix": PREFIX, "created_at": datetime.now().isoformat(),
+        "kind": "experiment_11_queue" if EXP11 else "experiment_8_rerun_queue", "prefix": PREFIX, "created_at": datetime.now().isoformat(),
         "arguments": vars(args), "git": _git(),
         "machine": {"platform": platform.platform(), "python": PY, "cpu_count": os.cpu_count(), "workers": args.workers},
         "protocol": {
             "time_budget": "search CPU time of Kisialiou's 5 reference restarts (x 300 iterations); RL charged native per-decision cost",
             "baseline_action_module": BASELINE_MODULE,
             "constant_load": f"{args.workers} busy processes whenever a reference/evaluation task runs",
-            "seed": SEED, "train_timesteps": TIMESTEPS, "ent_coef": 0.01, "progress_horizon": 300,
+            "seed": SEED, "train_seeds": TRAIN_SEEDS, "eval_seed": EVAL_SEED, "train_timesteps": TIMESTEPS, "ent_coef": 0.01,
+            "progress_horizon": 300, "experiment_11": EXP11, "n_test_by_size": N_TEST_BY_SIZE, "test_stride": TEST_STRIDE,
+            "export_and_freeze_references": EXPORT_REFERENCES,
             "operator_log_restarts": OPERATOR_LOG_RESTARTS, "n_test_per_size": N_TEST,
+            "control_log_restarts": CONTROL_LOG_RESTARTS, "trajectory_log": TRAJECTORY_LOG,
             "controls": {s: list(CONTROLS[s]) for s in CONTROLS} if not args.no_controls else {},
             "alt_sizes": args.alt_sizes,
         },
@@ -1047,12 +1174,44 @@ def main() -> None:
     parser.add_argument("--oldpool-ablation", action="store_true",
                         help="reference chunks only, with the baselines' original repair pool (adaptive_weighted_v1, no first-fit), "
                              "on Experiment 10's test instances; with --smoke: 2 small instances under its own prefix")
+    parser.add_argument("--exp11", action="store_true",
+                        help="Experiment 11: corrected engine and new cost model on fresh data (data/exp11), 3 training seeds on small/medium, "
+                             "FCR and VNR controls, 50/50/10 test instances, capped operator logs + cost traces, frozen references; "
+                             "with --smoke: 2 small instances under its own prefix")
+    parser.add_argument("--sizes", default="", help="restrict to these sizes (comma list), e.g. small,medium")
+    parser.add_argument("--train-seeds", default="", help="training seeds of the small and medium models (comma list)")
+    parser.add_argument("--large-train-seeds", default="", help="training seeds of the large model (comma list)")
+    parser.add_argument("--operator-log-restarts", type=int, default=None,
+                        help="per-iteration operator logs only for the first N restarts of every reference/evaluation episode, all sizes "
+                             "(default: the per-size tables above). Restart summaries are always complete")
+    parser.add_argument("--control-log-restarts", type=int, default=None,
+                        help="the same for the fixed-configuration controls (default: the per-size table above)")
+    parser.add_argument("--trajectory-log", action="store_true",
+                        help="keep a compact cost trace of every restart (trajectory_*.jsonl.gz next to the operator logs)")
     args = parser.parse_args()
     if args.oldpool_ablation:
         _configure_oldpool(smoke=args.smoke)
+    elif args.exp11:
+        _configure_exp11(smoke=args.smoke)
     elif args.smoke:
         _configure_smoke()
         args.alt_sizes = args.alt_sizes or "small"
+    global TRAJECTORY_LOG, SIZES
+    TRAJECTORY_LOG = TRAJECTORY_LOG or bool(args.trajectory_log)
+    if args.sizes:
+        wanted = [s for s in args.sizes.split(",") if s]
+        if any(s not in ("small", "medium", "large") for s in wanted):
+            parser.error("--sizes takes small, medium, large")
+        SIZES = tuple(s for s in SIZES if s in wanted)  # keeps the scheduling order
+    for key, raw in (("small", args.train_seeds), ("medium", args.train_seeds), ("large", args.large_train_seeds)):
+        if raw:
+            TRAIN_SEEDS[key] = tuple(int(x) for x in raw.split(",") if x)
+    for caps, value in ((OPERATOR_LOG_RESTARTS, args.operator_log_restarts), (CONTROL_LOG_RESTARTS, args.control_log_restarts)):
+        if value is not None:
+            if value < 0:
+                parser.error("log restart caps must be >= 0")
+            for size in caps:
+                caps[size] = value
     if args.status:
         print(STATUS_PATH.read_text() if STATUS_PATH.exists() else "no status file yet")
         return
@@ -1084,6 +1243,8 @@ def main() -> None:
     manifest["finished_at"] = datetime.now().isoformat()
     manifest["outcome"] = states
     QUEUE_MANIFEST.write_text(json.dumps(manifest, indent=2))
+    if EXPORT_REFERENCES:
+        check_frozen_references()
     _event(f"QUEUE END done={sum(1 for v in states.values() if v == 'done')}/{len(tasks)}")
 
 
