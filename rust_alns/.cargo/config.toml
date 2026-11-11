@@ -1,4 +1,9 @@
-[build]
+# macOS needs this link flag for a Python extension module (the Python symbols are resolved when the module is
+# imported). Linux must not get it, so it is limited to macOS targets.
+[target.'cfg(target_os = "macos")']
 rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+
 [env]
+# Interpreter for a plain `cargo build/test` on the author's Mac. A PYO3_PYTHON that is already exported wins over this
+# value (cargo does not override existing variables), which is how maturin and scripts/server/env.sh point it elsewhere.
 PYO3_PYTHON = "/Users/timothy/opt/miniconda3/envs/py312/bin/python"

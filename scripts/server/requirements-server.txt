@@ -1,0 +1,17 @@
+# Python packages for a Linux server, pinned to the versions of the author's Mac environment (conda env py312)
+# at the time of Experiment 10, so that a server run uses the same libraries.
+# Not listed here, installed by setup_server.sh in their own pip calls:
+#   torch==2.2.2            CPU wheel from https://download.pytorch.org/whl/cpu (the default PyPI wheel is the 800 MB CUDA build)
+#   stable_baselines3==2.7.0   with --no-deps: the Mac environment runs 2.7.0 on torch 2.2.2, which 2.7.0's metadata
+#                           does not allow (a stale 2.4.1 dist-info sits next to it there; the code is 2.7.0)
+numpy==1.26.4
+pandas==2.3.1
+PyYAML==6.0.2
+haversine==2.9.0
+matplotlib==3.10.0
+tqdm==4.67.1
+gymnasium==1.0.0
+cloudpickle==3.1.1
+psutil==5.9.0
+rich==14.1.0
+maturin==1.8.6

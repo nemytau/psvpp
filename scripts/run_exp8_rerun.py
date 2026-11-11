@@ -75,7 +75,8 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 REPO = Path(__file__).resolve().parents[1]
-PY = "/Users/timothy/opt/miniconda3/envs/py312/bin/python"
+# interpreter every task is started with: $PSVPP_PYTHON (scripts/server/env.sh), else the one running this script
+PY = os.environ.get("PSVPP_PYTHON") or sys.executable
 SIZES = ("large", "medium", "small")  # scheduling order: the longest chain first
 SEED = 42
 TIMESTEPS = 200_000
