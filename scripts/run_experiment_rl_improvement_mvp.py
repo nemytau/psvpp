@@ -338,6 +338,15 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--sample-actions",
+        action="store_true",
+        help=(
+            "Evaluate the RL policy with SAMPLED actions as its main result (mode rl_improvement_mvp). The state holds the previous "
+            "improvement and reward, so a greedy (argmax) policy repeats whatever it picks at the first step of a restart (Experiment 12 "
+            "validation, 2026-11-12: swap-only play for most models); sampling evaluates the distribution the policy was trained as."
+        ),
+    )
+    parser.add_argument(
         "--stochastic-check",
         action="store_true",
         help="Also evaluate RL policy with stochastic action sampling (deterministic=False)",
@@ -1497,7 +1506,7 @@ def main() -> None:
                     reward_module=args.reward_module,
                     chain_max_consecutive_improvements=args.chain_max_consecutive_improvements,
                     anti_repeat_penalty=args.anti_repeat_penalty,
-                    policy_deterministic=True,
+                    policy_deterministic=not args.sample_actions,
                     target_runtime_seconds=runtime_target_seconds,
                     restart_limit=args.eval_fixed_restarts,
                     progress_horizon=progress_horizon,
@@ -1528,7 +1537,7 @@ def main() -> None:
                     baseline_state_module=args.baseline_state_module,
                     chain_max_consecutive_improvements=args.chain_max_consecutive_improvements,
                     anti_repeat_penalty=args.anti_repeat_penalty,
-                    policy_deterministic=True,
+                    policy_deterministic=not args.sample_actions,
                     target_runtime_seconds=runtime_target_seconds,
                     restart_limit=args.eval_fixed_restarts,
                     progress_horizon=progress_horizon,

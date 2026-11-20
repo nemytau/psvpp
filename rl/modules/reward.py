@@ -584,3 +584,96 @@ class TerminalTimeReward(BaseRewardFunction):
             return 0.0
         charge = min(self.TIME_PENALTY_PER_MS * _restart_search_ms(env), self.MAX_TIME_PENALTY)
         return float(self.TERMINAL_WEIGHT * _restart_gain(result, env) - charge)
+
+
+@register_reward("alns_score_time_v2")
+class AlnsScoreTimeV2Reward(AlnsScoreTimeReward):
+    """Experiment 12 fix attempt (2026-11-12): alns_score_time_v1 with a time tax at the level of the reward rate.
+
+    Why: with 0.002 per ms the tax on a deep_swap step (~3.5 ms on small) is 0.007, against a mean per-step score of 0.03, so the policy
+    drifted into swap-only play (frequent tiny bests and 'better than current' scores, no fleet reduction). A step is only worth its time
+    if it earns more than the average reward rate, roughly 0.01 per ms, so the tax is 0.01 per ms (cap 1.0)."""
+
+    version = "alns-score-time-2.0"
+
+    TIME_PENALTY_PER_MS = 0.01
+    MAX_TIME_PENALTY = 1.0
+
+
+@register_reward("gain_time_v1")
+class GainTimeReward(BaseRewardFunction):
+    """Experiment 12 fix attempt (2026-11-12): reward proportional to the SIZE of the step's gain, minus a time tax.
+
+    GAIN_WEIGHT x (reduction of the restart's best cost in this step / the restart's start cost) - TIME_PENALTY_PER_MS x step CPU ms.
+    The ALNS score pays 1.0 for any new best, a vessel removal and a 0.01% polish alike; here a fleet reduction (10% and more) is worth
+    2 and more, a polish a few hundredths. The per-step rewards of a restart sum to GAIN_WEIGHT x the restart's gain, the quantity
+    arm R3 pays only at the end, so the signal is dense and the credit goes to the step that earned it."""
+
+    version = "gain-time-1.0"
+
+    GAIN_WEIGHT = 20.0
+    TIME_PENALTY_PER_MS = 0.003
+    MAX_TIME_PENALTY = 1.0
+
+    def compute(self, result: Dict[str, Any], env: Any) -> float:
+        initial = float(getattr(env, "initial_cost", 0.0) or 0.0)
+        prev_best = getattr(env, "last_best_cost", None)
+        reward = 0.0
+        if initial > 0.0 and prev_best is not None:
+            reward = self.GAIN_WEIGHT * max(0.0, float(prev_best) - float(result.get("best_cost", prev_best))) / initial
+        elapsed_ns = _step_search_ns(result)
+        if elapsed_ns is not None and elapsed_ns > 0:
+            reward -= min(self.TIME_PENALTY_PER_MS * float(elapsed_ns) / 1e6, self.MAX_TIME_PENALTY)
+        return float(reward)
+
+
+class GainTimeFamilyReward(BaseRewardFunction):
+    """Experiment 12 tax sweep (2026-11-13): gain_time_v1 with the per-ms time tax and an optional late bonus as constants.
+
+    reward = GAIN_WEIGHT x (reduction of the restart's best cost in this step / the restart's start cost) x (1 + LATE_BONUS x phase) - TIME_PENALTY_PER_MS x step CPU ms,
+    phase = (iteration + 1) / progress_horizon in 0..1 (progress_horizon is shared by training and evaluation, so the last_reward feature of the state means the same in both).
+
+    Why: the evaluation logs of the v2 policies show that sequences with relocation or swap find a new restart best 10-17x more often late in a restart (and give 2-5x the gain per
+    decision) but that the late gain is ~1e-4 of the start cost, i.e. a reward of ~0.002, against a tax of 0.005 (small) to 0.04 (medium) per such step; and the tax is tens to thousands of
+    times the value of CPU time implied by the anytime curves. The sweep varies the tax over 3e-3 (= gain_time_v1) ... 0 and adds the late bonus to two of the levels. Validation only."""
+
+    version = "gain-time-family-2.0"
+
+    GAIN_WEIGHT = 20.0
+    TIME_PENALTY_PER_MS = 0.003
+    MAX_TIME_PENALTY = 1.0
+    LATE_BONUS = 0.0
+
+    def compute(self, result: Dict[str, Any], env: Any) -> float:
+        initial = float(getattr(env, "initial_cost", 0.0) or 0.0)
+        prev_best = getattr(env, "last_best_cost", None)
+        reward = 0.0
+        if initial > 0.0 and prev_best is not None:
+            gain = max(0.0, float(prev_best) - float(result.get("best_cost", prev_best))) / initial
+            horizon = float(max(int(getattr(env, "progress_horizon", None) or getattr(env, "max_iterations", 1) or 1), 1))
+            phase = min(1.0, (int(getattr(env, "iteration", 0)) + 1) / horizon)
+            reward = self.GAIN_WEIGHT * gain * (1.0 + self.LATE_BONUS * phase)
+        elapsed_ns = _step_search_ns(result)
+        if elapsed_ns is not None and elapsed_ns > 0 and self.TIME_PENALTY_PER_MS > 0.0:
+            reward -= min(self.TIME_PENALTY_PER_MS * float(elapsed_ns) / 1e6, self.MAX_TIME_PENALTY)
+        return float(reward)
+
+
+GAIN_TIME_FAMILY_TAXES = (("3e-3", 3e-3), ("1e-3", 1e-3), ("3e-4", 3e-4), ("1e-4", 1e-4), ("3e-5", 3e-5), ("0", 0.0))
+GAIN_TIME_FAMILY_LATE = (0, 10)
+
+
+def gain_time_family_name(tax_label: str, late: int) -> str:
+    return f"gain_time_tax{tax_label}_late{late}_v2"
+
+
+def _register_gain_time_family() -> None:
+    for tax_label, tax in GAIN_TIME_FAMILY_TAXES:
+        for late in GAIN_TIME_FAMILY_LATE:
+            cls = type(f"GainTimeTax{tax_label.replace('-', 'm')}Late{late}", (GainTimeFamilyReward,),
+                       {"TIME_PENALTY_PER_MS": tax, "LATE_BONUS": float(late), "version": f"gain-time-family-2.0/tax{tax_label}/late{late}",
+                        "__doc__": f"GainTimeFamilyReward with a tax of {tax_label} per ms and a late bonus of {late}."})
+            register_reward(gain_time_family_name(tax_label, late))(cls)
+
+
+_register_gain_time_family()

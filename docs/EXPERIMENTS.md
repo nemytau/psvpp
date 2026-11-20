@@ -174,6 +174,9 @@ plot): `docs/experiments/diary_entry_fixed_seq_ablation_and_weight_evolution.md`
 **Status**: small/medium done. Large not yet run — no longer blocked (Experiment 7 below has
 completed), just not prioritized yet.
 
+**Update 2026-11-16**: the weights of the current baselines (first-fit pool, δ = 50, three seeds, all three sizes) were rebuilt by replaying the update rule on the Exp 11/12 reference logs;
+results, the instance dependence and two open questions about the update rule are in `docs/EXP12_CHAIN_ANALYSIS.md` section 11 (`scripts/analyze_policies_weights.py`).
+
 ---
 
 ## Experiment 7 — Fixed-sequence improvement ablation (done, 2026-09-02)
@@ -1109,3 +1112,8 @@ cost of the best solutions: in the initial solutions of Experiment 10's test ins
 for small / medium / large), so the new rates raise the fuel burnt by a factor 1.19 / 1.17 / 1.15, and the fuel share of Kisialiou's best solutions from 15.8 / 16.6 / 17.7% to about
 **18.3 / 18.8 / 19.8%**. Sensitivity: sailing at economy speed with waiting on DP (0.375 / 0.325) gives about 16%, full speed with drifting (0.775 / 0.115) about 21%. Fuel is therefore
 about a fifth of the cost, not a quarter; reaching 25% would need roughly 1.4 × the price. Estimate from initial-solution hours, not measured on best solutions.
+
+## Experiment 12, final result for Paper 1 (frozen 2026-11-20)
+
+The paper's arm is the 48-triple action space `op_triple_v2` (g1 reward, 1M steps, sampled evaluation) on small, medium and large (seeds 5 / 5 / 3), compared with Kisialiou and the adaptive baseline under one master denominator.
+Record, launch commands, pins and the verification command: `docs/PAPER1_FROZEN_RESULTS.md` (git tag `paper1-triple-v1`); analysis: `docs/EXP12_CHAIN_ANALYSIS.md` section 12.

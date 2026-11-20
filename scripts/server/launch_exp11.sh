@@ -5,7 +5,10 @@
 #   scripts/server/launch_exp11.sh start     # preflight, then the queue in tmux session "exp11" (provenance + monitor + pinned queue)
 #   scripts/server/launch_exp11.sh status    # sessions, last events, status table, memory/steal monitor
 #   scripts/server/launch_exp11.sh stage2    # after stage 1: the second reward (alns_score_time_v1), 3 seeds on small + medium
-#   scripts/server/launch_exp11.sh exp12     # after stage 2 (deploy first): rebuild the extension, then Experiment 12 (docs/EXPERIMENTS.md)
+#   scripts/server/launch_exp11.sh exp12 [queue args]   # after stage 2 (deploy first): rebuild the extension, then Experiment 12, e.g. exp12 --arms r1 --train-seeds 42,43,44
+#   scripts/server/launch_exp11.sh validate  # Experiment 12 development on data/exp12_validation (rsync it first): 200k steps, then 1M steps; own references
+#   scripts/server/launch_exp11.sh revalidate [tag]   # R1 only, 1M steps, validation instances (after the train split changed)
+#   scripts/server/launch_exp11.sh vstatus   # status tables of the validation runs
 #
 # The queue is resumable: after a crash or a reboot, `start` again continues where it stopped (finished chunks, trainings and
 # evaluation shards are never redone). Everything of the experiment must run on this one machine with 4 workers.
@@ -99,6 +102,8 @@ case "${1:-check}" in
     done_n=$(sed -E 's/.*done=([0-9]+)\/([0-9]+).*/\1/' <<<"$last"); total_n=$(sed -E 's/.*done=([0-9]+)\/([0-9]+).*/\2/' <<<"$last")
     [ "$done_n" = "$total_n" ] || { echo "the last Experiment 11 queue ended with $last: finish it first"; exit 1; }
     grep -q -- "--exp12" scripts/run_exp8_rerun.py || { echo "the Experiment 12 sources are not here: run scripts/server/deploy.sh on the Mac first"; exit 1; }
+    [ -f data/exp12/TRAIN_GRID_MANIFEST.json ] \
+      || { echo "data/exp12 (train split of 165 per size + Experiment 11's test) is missing here: on the Mac run  rsync -aL -e 'ssh -i ~/.ssh/hetzner_psvpp' data/exp12/ psvpp@<ip>:psvpp/data/exp12/"; exit 1; }
     # shellcheck disable=SC1091
     . scripts/server/env.sh
     echo "Experiment 11 finished: $last"
@@ -107,7 +112,7 @@ case "${1:-check}" in
     SESSION=exp12
     PREFLIGHT_EXTRA=tests.test_improvement_library preflight || { echo "preflight failed: not starting"; exit 1; }
     mkdir -p logs/exp12_queue logs/exp12_machine
-    tmux new-session -d -s "$SESSION" "bash '$REPO/scripts/server/launch_exp11.sh' _run3"
+    tmux new-session -d -s "$SESSION" "bash '$REPO/scripts/server/launch_exp11.sh' _run3 ${*:2}"
     echo "started tmux session '$SESSION' at $(date -Is) (Experiment 12)"
     ;;
   _run3)  # inside tmux
@@ -117,11 +122,179 @@ case "${1:-check}" in
     scripts/server/monitor.sh logs/exp12_machine &
     MON=$!
     rc=0
-    scripts/server/pin.sh python scripts/run_exp8_rerun.py --exp12 --workers "$WORKERS" >> logs/exp12_queue/queue.log 2>&1 || rc=$?
+    shift   # the arguments given to `exp12` (for example: --arms r1 --train-seeds 42,43,44)
+    scripts/server/pin.sh python scripts/run_exp8_rerun.py --exp12 "$@" --workers "$WORKERS" >> logs/exp12_queue/queue.log 2>&1 || rc=$?
     echo "Experiment 12 queue exited with $rc at $(date -Is)" >> logs/exp12_queue/queue.log
     kill "$MON" 2>/dev/null || true
     ;;
+  exp12cfg)  # Experiment 12 fallback design: train on Experiment 11's 65 instances per size, test on fresh replicates of the same 13 configs (data/exp12_cfg), own references
+    [ -f data/exp12_cfg/CFG_TEST_MANIFEST.json ] \
+      || { echo "data/exp12_cfg is missing here: on the Mac run  rsync -aL -e 'ssh -i ~/.ssh/hetzner_psvpp' data/exp12_cfg/ psvpp@<ip>:psvpp/data/exp12_cfg/"; exit 1; }
+    grep -q -- "--cfg-test" scripts/run_exp8_rerun.py || { echo "the sources are not here: run scripts/server/deploy.sh on the Mac first"; exit 1; }
+    # shellcheck disable=SC1091
+    . scripts/server/env.sh
+    SESSION=exp12c
+    PREFLIGHT_EXTRA=tests.test_improvement_library preflight || { echo "preflight failed: not starting"; exit 1; }
+    mkdir -p logs/exp12cfg_queue logs/exp12cfg_machine
+    tmux new-session -d -s "$SESSION" "bash '$REPO/scripts/server/launch_exp11.sh' _run4 ${*:2}"
+    echo "started tmux session '$SESSION' at $(date -Is) (Experiment 12, config-matched fallback design)"
+    ;;
+  _run4)  # inside tmux
+    # shellcheck disable=SC1091
+    . scripts/server/env.sh
+    scripts/server/provenance.sh logs/exp12cfg_machine/provenance.txt
+    scripts/server/monitor.sh logs/exp12cfg_machine &
+    MON=$!
+    rc=0
+    shift   # the arguments given to `exp12cfg` (for example: --arms r1 --train-seeds 42,43,44 --sizes small,medium,large)
+    scripts/server/pin.sh python scripts/run_exp8_rerun.py --exp12 --cfg-test "$@" --workers "$WORKERS" >> logs/exp12cfg_queue/queue.log 2>&1 || rc=$?
+    echo "Experiment 12 (config-matched) queue exited with $rc at $(date -Is)" >> logs/exp12cfg_queue/queue.log
+    kill "$MON" 2>/dev/null || true
+    ;;
+  runq)  # generic queue launcher (2026-11-13): runq <name> <queue arguments> [--then <queue arguments> ...]
+         # every queue is `python scripts/run_exp8_rerun.py <arguments> --workers 4` under pin.sh, one after the other (a failing queue does not stop the next one);
+         # tmux session q_<name>, log logs/runq/<name>.log (the queues keep their own event logs under logs/<prefix>_queue/). Examples:
+         #   runq g1ext --exp12 --arms g1 --train-seeds 42,43,44,45,46 --large-train-seeds 42,43,44 --sizes small,medium,large --sampled-eval \
+         #        --then --exp12 --extra-large --arms g1 --large-train-seeds 42,43,44 --sampled-eval
+         #   runq triple --exp12 --action-space op_triple_v2 --arms g1 --train-seeds 42,43,44 --sizes small,medium --sampled-eval
+         #   runq refseeds --exp12 --baseline-seed 43 --then --exp12 --baseline-seed 44
+         #   runq reeval --exp11 --sampled-reeval --no-controls
+    name="${2:?usage: $0 runq <name> <queue arguments> [--then <queue arguments> ...]}"
+    [ $# -ge 3 ] || { echo "no queue arguments given"; exit 1; }
+    grep -q -- "--baseline-seed" scripts/run_exp8_rerun.py || { echo "the sources are not here: run scripts/server/deploy.sh on the Mac first"; exit 1; }
+    last=$(grep "QUEUE END" logs/exp12_queue/events.log 2>/dev/null | tail -1 || true)
+    echo "last queue of logs/exp12_queue: ${last:-none yet}"
+    # shellcheck disable=SC1091
+    . scripts/server/env.sh
+    SESSION="q_$name"
+    PREFLIGHT_EXTRA="tests.test_improvement_library tests.test_gain_time_family" preflight || { echo "preflight failed: not starting"; exit 1; }
+    mkdir -p logs/runq
+    tmux new-session -d -s "$SESSION" "bash '$REPO/scripts/server/launch_exp11.sh' _runq $name ${*:3}"
+    echo "started tmux session '$SESSION' at $(date -Is); log logs/runq/$name.log"
+    ;;
+  _runq)  # inside tmux
+    # shellcheck disable=SC1091
+    . scripts/server/env.sh
+    name="$2"; shift 2
+    mkdir -p logs/runq "logs/runq_${name}_machine"
+    scripts/server/provenance.sh "logs/runq_${name}_machine/provenance.txt"
+    scripts/server/monitor.sh "logs/runq_${name}_machine" &
+    MON=$!
+    LOG="logs/runq/$name.log"
+    echo "chain $name starts $(date -Is)" >> "$LOG"
+    qargs=()
+    for a in "$@" "--then"; do
+      if [ "$a" = "--then" ]; then
+        if [ ${#qargs[@]} -gt 0 ]; then
+          echo "queue [${qargs[*]}] starts $(date -Is)" >> "$LOG"
+          rc=0
+          scripts/server/pin.sh python scripts/run_exp8_rerun.py "${qargs[@]}" --workers "$WORKERS" >> "$LOG" 2>&1 || rc=$?
+          echo "queue [${qargs[*]}] exited with $rc at $(date -Is)" >> "$LOG"
+        fi
+        qargs=()
+      else
+        qargs+=("$a")
+      fi
+    done
+    echo "chain $name finished $(date -Is)" >> "$LOG"
+    kill "$MON" 2>/dev/null || true
+    ;;
+  exp12more)  # after the final Experiment 12 run: (1) more seeds (small/medium 45,46 -> 5 seeds; large 43,44 -> 3 seeds) on the final run's test instances,
+              # (2) the other 40 of the 50 large test instances (own references, prefix exp12x) for every large model and the control. Resumable, sampled evaluation.
+    grep -q "QUEUE END done=62/62" logs/exp12_queue/events.log 2>/dev/null || { echo "the final Experiment 12 run has not finished (no 'QUEUE END done=62/62' in logs/exp12_queue/events.log)"; exit 1; }
+    grep -q -- "--extra-large" scripts/run_exp8_rerun.py || { echo "the sources are not here: run scripts/server/deploy.sh on the Mac first"; exit 1; }
+    # shellcheck disable=SC1091
+    . scripts/server/env.sh
+    SESSION=exp12m
+    PREFLIGHT_EXTRA=tests.test_improvement_library preflight || { echo "preflight failed: not starting"; exit 1; }
+    mkdir -p logs/exp12_queue logs/exp12x_queue logs/exp12more_machine
+    tmux new-session -d -s "$SESSION" "bash '$REPO/scripts/server/launch_exp11.sh' _run5"
+    echo "started tmux session '$SESSION' at $(date -Is) (Experiment 12: more seeds, then the other 40 large test instances)"
+    ;;
+  _run5)  # inside tmux
+    # shellcheck disable=SC1091
+    . scripts/server/env.sh
+    scripts/server/provenance.sh logs/exp12more_machine/provenance.txt
+    scripts/server/monitor.sh logs/exp12more_machine &
+    MON=$!
+    echo "more seeds start $(date -Is)" >> logs/exp12_queue/queue.log
+    rc1=0
+    scripts/server/pin.sh python scripts/run_exp8_rerun.py --exp12 --arms v2 --train-seeds 42,43,44,45,46 --large-train-seeds 42,43,44 \
+      --sizes small,medium,large --sampled-eval --workers "$WORKERS" >> logs/exp12_queue/queue.log 2>&1 || rc1=$?
+    echo "more seeds queue exited with $rc1 at $(date -Is)" >> logs/exp12_queue/queue.log
+    echo "extra large instances start $(date -Is)" >> logs/exp12x_queue/queue.log
+    rc2=0
+    scripts/server/pin.sh python scripts/run_exp8_rerun.py --exp12 --extra-large --arms v2 --large-train-seeds 42,43,44 \
+      --sampled-eval --workers "$WORKERS" >> logs/exp12x_queue/queue.log 2>&1 || rc2=$?
+    echo "extra large queue exited with $rc2 at $(date -Is)" >> logs/exp12x_queue/queue.log
+    kill "$MON" 2>/dev/null || true
+    ;;
+  validate)  # Experiment 12 development runs on the validation instances (never the test set): 200k steps, then 1M steps, own references
+    [ -f data/exp12_validation/VALIDATION_MANIFEST.json ] \
+      || { echo "data/exp12_validation is missing here: on the Mac run  rsync -a -e 'ssh -i ~/.ssh/hetzner_psvpp' data/exp12_validation/ psvpp@<ip>:psvpp/data/exp12_validation/"; exit 1; }
+    grep -q -- "--validation" scripts/run_exp8_rerun.py || { echo "the Experiment 12 sources are not here: run scripts/server/deploy.sh on the Mac first"; exit 1; }
+    # shellcheck disable=SC1091
+    . scripts/server/env.sh
+    echo "rebuilding the Rust extension (adds the optional improvement_sequence parameter; every other path is unchanged)"
+    ( cd rust_alns && maturin develop --release 2>&1 | tail -3 )
+    SESSION=exp12v
+    PREFLIGHT_EXTRA=tests.test_improvement_library preflight || { echo "preflight failed: not starting"; exit 1; }
+    mkdir -p logs/exp12val_machine
+    tmux new-session -d -s "$SESSION" "bash '$REPO/scripts/server/launch_exp11.sh' _runv"
+    echo "started tmux session '$SESSION' at $(date -Is) (Experiment 12 validation: 200k, then 1M steps)"
+    ;;
+  _runv)  # inside tmux
+    # shellcheck disable=SC1091
+    . scripts/server/env.sh
+    scripts/server/provenance.sh logs/exp12val_machine/provenance.txt
+    scripts/server/monitor.sh logs/exp12val_machine &
+    MON=$!
+    CHAIN=logs/exp12val_machine/chain.log
+    rc_a=0
+    echo "validation 200k starts $(date -Is)" >> "$CHAIN"
+    scripts/server/pin.sh python scripts/run_exp8_rerun.py --exp12 --validation 200k --workers "$WORKERS" >> "$CHAIN" 2>&1 || rc_a=$?
+    echo "validation 200k exited with $rc_a at $(date -Is)" >> "$CHAIN"
+    rc_b=0
+    echo "validation 1m starts $(date -Is)" >> "$CHAIN"
+    scripts/server/pin.sh python scripts/run_exp8_rerun.py --exp12 --validation 1m --train-timesteps 1000000 --workers "$WORKERS" >> "$CHAIN" 2>&1 || rc_b=$?
+    echo "validation 1m exited with $rc_b at $(date -Is)" >> "$CHAIN"
+    kill "$MON" 2>/dev/null || true
+    ;;
+  revalidate)  # R1 only, 1M steps, on the validation instances, trained on whatever data/exp12_validation/.../train holds now (tag = $2, default 1m_t165)
+    tag="${2:-1m_t165}"
+    [ -f data/exp12_validation/VALIDATION_MANIFEST.json ] || { echo "data/exp12_validation is missing here"; exit 1; }
+    # shellcheck disable=SC1091
+    . scripts/server/env.sh
+    SESSION=exp12v
+    PREFLIGHT_EXTRA=tests.test_improvement_library preflight || { echo "preflight failed: not starting"; exit 1; }
+    mkdir -p logs/exp12val_machine
+    tmux new-session -d -s "$SESSION" "bash '$REPO/scripts/server/launch_exp11.sh' _runv2 $tag ${*:3}"
+    echo "started tmux session '$SESSION' at $(date -Is) (validation $tag: ${*:3} 1M steps)"
+    ;;
+  _runv2)  # inside tmux
+    # shellcheck disable=SC1091
+    . scripts/server/env.sh
+    tag="${2:-1m_t165}"
+    shift 2   # what is left (default: --arms r1) goes to the queue
+    [ $# -gt 0 ] || set -- --arms r1
+    scripts/server/provenance.sh "logs/exp12val_machine/provenance_$tag.txt"
+    scripts/server/monitor.sh logs/exp12val_machine &
+    MON=$!
+    CHAIN=logs/exp12val_machine/chain.log
+    rc=0
+    echo "validation $tag (R1 only) starts $(date -Is)" >> "$CHAIN"
+    scripts/server/pin.sh python scripts/run_exp8_rerun.py --exp12 --validation "$tag" "$@" --train-timesteps 1000000 --workers "$WORKERS" >> "$CHAIN" 2>&1 || rc=$?
+    echo "validation $tag exited with $rc at $(date -Is)" >> "$CHAIN"
+    kill "$MON" 2>/dev/null || true
+    ;;
+  vstatus)
+    # shellcheck disable=SC1091
+    . scripts/server/env.sh
+    tmux ls 2>/dev/null || echo "no tmux sessions"
+    tail -4 logs/exp12val_machine/chain.log 2>/dev/null
+    for tag in 200k 1m 1m_t165; do echo "--- validation $tag"; tail -3 "logs/exp12val_${tag}_queue/events.log" 2>/dev/null || echo "not started"; python scripts/run_exp8_rerun.py --exp12 --validation "$tag" --status 2>/dev/null | head -30; done
+    ;;
   *)
-    echo "usage: $0 check|start|status|stage2|exp12"; exit 2
+    echo "usage: $0 check|start|status|stage2|exp12|exp12more|runq|exp12cfg|validate|revalidate|vstatus"; exit 2
     ;;
 esac
