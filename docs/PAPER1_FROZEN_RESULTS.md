@@ -25,6 +25,28 @@ a changed number needs a new tag and a new entry here, and the old one stays.
 Geometric mean cost triple / Kisialiou per dataset: 0.9840 (95% CI 0.9677..0.9965) small, 0.9697 (0.9556..0.9832) medium, 1.0002 (0.9930..1.0065) large; against the adaptive baseline 0.9846 / 0.9590 / 0.9448 (cheaper on 48 / 50 / 50 datasets, p < 0.0001).
 **Qualification that must travel with these numbers**: the mean advantage comes from vessel-saving events (fewer / equal / more vessels than Kisialiou in 44/705/1, 139/605/6, 33/401/16 run x dataset pairs); at equal fleet the triple is slightly dearer (1.0005 / 1.0031 / 1.0058), and on the typical large dataset Kisialiou is cheaper (triple cheaper on 8 of 50, Wilcoxon p 0.0019). Report the means together with the per-dataset tests and the equal-fleet comparison.
 
+## Derived for Paper 1: the ratio against the three compared methods (2026-11-23)
+
+The paper reports three methods, so a ratio against the master denominator would divide by
+the cost of runs it never describes, and no method would reach 1.0000 on more than a few
+datasets. It therefore uses a second, derived denominator: on each dataset the cheapest
+seed-mean cost of **the three methods it compares** (Kisialiou original = ALNS-FI, adaptive
+= ALNS, triple = the RL-enhanced variant). The frozen tables above are unchanged; this is an
+additional denominator, not a replacement.
+
+| method | small | medium | large |
+|---|---|---|---|
+| ALNS (adaptive, 3 seeds) | 1.0173 | 1.0465 | 1.0678 |
+| ALNS-FI (Kisialiou, 3 seeds) | 1.0184 | 1.0347 | 1.0076 |
+| RL-enhanced (triple, 5/5/3 seeds) | 1.0005 | 1.0022 | 1.0076 |
+
+Computed by `code/frozen_results.py` in the paper repository, which imports
+`scripts/analyze_exp12*.py` and calls their loaders, so the run selection and every cost
+come from the code above. Its `--validate` reproduces, from the same files: the mean ratios
+of section 1 under the master denominator, the mean restart counts of section 3 (23.3 / 54.9
+/ 202.2 and 5), the operator shares of section 6, and the adaptive layer's selection shares
+in `output/exp12_analysis/policies_weights/report.md`. All agree to the published decimals.
+
 ## Where everything is
 
 - **Code**: scripts `scripts/run_exp8_rerun.py` (queue; `--exp12 --action-space op_triple_v2`, `--extra-large`), `scripts/run_experiment_rl_improvement_mvp.py` (training / evaluation), `rl/modules/reward.py` (`gain_time_v1`), server tooling `scripts/server/`.
