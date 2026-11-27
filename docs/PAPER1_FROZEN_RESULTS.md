@@ -1,5 +1,7 @@
 # Paper 1 — frozen result: RL-enforced ALNS with the `op_triple_v2` action space (frozen 2026-11-20)
 
+> **2026-11-27: published as is, known bugs deferred.** These results were produced with bugs that are to be fixed after Paper 1, among them: the departure spread is not enforced after construction, and the insertion cost is wrong. See `docs/KNOWN_BUGS.md`; the definition of the experiment is `docs/PAPER1_FROZEN_EXPERIMENT.md`.
+
 This is the result Paper 1 reports. Git tag **`paper1-triple-v1`** marks the commit that contains the code, the analysis and this record. Nothing below is to be re-run or re-tuned for the paper;
 a changed number needs a new tag and a new entry here, and the old one stays.
 
@@ -8,7 +10,7 @@ a changed number needs a new tag and a new entry here, and the old one stays.
 - **Arm**: PPO (Stable-Baselines3) choosing, at every ALNS iteration, one of 48 triples (3 destroy x 4 repair x 4 improvement operators) = action space `op_triple_v2`; state `features_improvement_v3`; reward `gain_time_v1` (g1);
   1M training steps, entropy coefficient 0.01, 300 iterations per restart, matched 165-instance training set per size, **sampled** (not greedy) evaluation.
 - **Baselines**: Kisialiou original ALNS and the adaptive weighted ALNS (pool of 3 destroy x 4 repair with first-fit), 3 evaluation seeds each (42 = frozen reference, 43, 44). Also in the master denominator: the library arms `v2` / `g1`, the fixed fcr>reloc control and Experiment 11's models and controls (`docs/EXP12_CHAIN_ANALYSIS.md` section 0).
-- **Protocol**: unit = the dataset (50 test instances per size; large = 10 original + 40 extra); every method gets the CPU time of the frozen Kisialiou reference run on that instance (5 restarts x 300 iterations) as its budget; the Python decision overhead is charged at 5.7 us per decision;
+- **Protocol**: unit = the dataset (50 test instances per size; large = 10 original + 40 extra); every method gets the CPU time of the frozen Kisialiou reference run on that instance (5 restarts x 300 iterations) as its budget; the Python decision overhead is charged at 6.64 us per decision (corrected 2026-11-26; 5.7 us was the library arms' charge);
   all ratio tables use ONE denominator, the **new master denominator** (cheapest final cost of any run of any method on the dataset, including every triple run); 1.0000 = best.
 - **Seeds**: triple small and medium 42-46, large 42-44 (50 instances). Seeds 42-44 of small and medium were trained and evaluated on the first rented server (2026-11-13 chain), everything else on the second (2026-11-16/17); same machine type (CCX33, 4 pinned workers), the second 1-3% faster on the speed probe (about 0.02% in cost).
 
