@@ -201,10 +201,13 @@ Operator use (sampled decisions in the logged restarts, at most the first 20 of 
 | The methods start from different schedules | identical per restart at evaluation seed 42; averages over seeds 42-44 differ |
 | Greedy evaluation fails because the state contains the previous action | cause not established; the frozen policies hardly react to those features |
 | The schedules satisfy the spread of departures | they need not (D1) |
+| The rewards of a restart sum to 20 × the relative improvement obtained over it | only the gain term does; the total is that minus the time penalties. Averages per evaluation restart of the frozen policies, small / medium / large: gain term 5.28 / 4.79 / 4.04, penalties 1.27 / 4.29 / 9.66 (full restarts in the evaluation logs) |
+| Removing a vessel cuts cost by a tenth or more and is worth 2 or more, so the penalty cap of 1 is never more than half of it | a step removing one vessel earned a median 4.4 / 3.1 / 1.9, and less than 2 in 0 / 5 / 60 % of cases (`scripts/checks/vessel_reward_check.py`: exact replays of restart 0, seed 42; 42 / 44 / 48 such steps) |
+| The state includes recent success rates of the destroy and repair operators and recent rewards | five of the six rates are constant and the recent rewards are always 0 (section 7) |
 
 ## 12. Files
 
 - Frozen record and numbers: `docs/PAPER1_FROZEN_RESULTS.md`; pins `docs/paper1_frozen/`; check with `python scripts/freeze_paper1_results.py --check`.
 - Known bugs: `docs/KNOWN_BUGS.md`.
-- Analyses: `scripts/analyze_exp12_triple.py` (paired tests, fleet, seeds, operator mix; reports the master denominator), `scripts/analyze_state_dependence.py`, `scripts/check_departure_spread.py`, `scripts/checks/insertion_cost_check.rs`, `scripts/checks/state_inputs_check.py`.
+- Analyses: `scripts/analyze_exp12_triple.py` (paired tests, fleet, seeds, operator mix; reports the master denominator), `scripts/analyze_state_dependence.py`, `scripts/check_departure_spread.py`, `scripts/checks/insertion_cost_check.rs`, `scripts/checks/state_inputs_check.py`, `scripts/checks/vessel_reward_check.py`.
 - Paper tables and figures: `code/frozen_results.py` and `code/make_tables.py` in the paper repository.
