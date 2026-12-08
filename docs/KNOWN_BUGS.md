@@ -155,6 +155,8 @@ There is no observation normalisation, and these enter the network raw:
 
 **Effect** (`scripts/analyze_state_dependence.py`, output `output/exp12_analysis/triple/state_dependence.md`). In all 13 frozen policies the first-layer tanh units are saturated (share with |output| > 0.999 on synthetic states from realistic ranges: 1.000). The action probabilities depend essentially on inputs 0-2 alone: resampling all other inputs changes them by at most 0.0012 (mean total-variation distance). Over states visited in evaluation, 10 of the 13 policies still vary (0.22-0.51 from their own average, mostly early in a restart); medium seed 44 and large seed 44 are static, large seed 42 nearly so.
 
+**Why the raw costs dominate** (arithmetic, 2026-12-08). Stable-Baselines3's `MlpPolicy` defaults to tanh with orthogonal initialisation at gain sqrt(2), so with 45 inputs the first-layer weights are about 0.21. One cost input alone then contributes about 9x10^5 to a pre-activation, and tanh of that is 1 to machine precision; on a realistic state vector all 64 units of the first layer saturate, the smallest pre-activation being about 3x10^4. Two things follow. The first layer gets no gradient, so it keeps its random initialisation for the whole of training. And it acts as a sign function whose signs only the costs can flip: against a cost term of 9x10^5 the iteration counter contributes about 63, vessels used about 1.5, and a ratio or a flag about 0.2. Simulating the layer, a cost fall of 0.5 % or 2 % over a restart flips no sign at all, 10 % flips one of the 64 and 30 % flips two. That is the mechanism behind the measured result above, and why the policies vary mostly early in a restart.
+
 ### D4b. Dead or mislabelled inputs
 
 | inputs | meant as | actual value |
@@ -208,6 +210,50 @@ In standard regret insertion such a visit is the most urgent and goes first. Her
 - RL training: all episodes on an instance start from the same initial schedule and engine seed, which probably limits variety.
 - Run manifests record no commit hash.
 - The `rust_alns_py` installed in the Mac's `py312` environment is an old build (2026-10-22); rebuild before running anything locally.
+
+## Planned changes (decided, 2026-12-08)
+
+These are changes we have decided to make. They are not corrections of wrong behaviour,
+except where they point at a bug above.
+
+### P1. Restore route re-optimisation during the search, with a cache
+
+**Now.** The travelling salesman problem is solved only while the initial schedule is
+built. `optimize_voyage_route` is called from `operators/initial_solution.rs:80` alone,
+and `assign_smallest_available_vessel` (the only caller of `solve_and_get_end_time`) only
+from `operators/initial_solution.rs:79`. The one other call to `optimize_voyage_route`,
+`structs/solution.rs:497`, is commented out inside `optimal_insert_visit`, whose whole
+body is commented out and which nothing calls. During the search all three repair
+operators evaluate an insertion with `evaluate_greedy_insertion`
+(`utils/tsp_solver.rs:112`), which tries each position for the new visit and keeps the
+order of the others, so a voyage drifts away from its optimal sequence as it is modified.
+
+**Change.** Re-optimise the sequence of a voyage after it is modified, as the paper
+already describes.
+
+**Why a cache is needed with it.** `top_k_visit_insertion_costs`
+(`structs/solution.rs:329`) calls `evaluate_greedy_insertion` once per candidate voyage
+per unassigned visit, every iteration, and deep greedy and k-regret both go through it.
+Solving a TSP in that loop instead of evaluating one sequence would multiply the cost of
+a repair by the solve time, and Table A7 of the paper already shows repair at 0.085 to
+0.95 ms per call. Cache the solved sequences instead. `solve_internal`
+(`utils/tsp_solver.rs:166`) depends on the visit set, the vessel speed and the voyage
+start time; the fleet is homogeneous and a voyage departs at a fixed time on its day, so
+in practice the key is the set of visits plus the departure day. The same voyage
+composition then costs one solve however often it is evaluated.
+
+**Effect on Paper 1.** Section 2.3 and Appendix D of the paper say that modified voyages
+are re-optimised, and they have been kept on the strength of this change. They are wrong
+for the frozen runs and become right only once this lands and the experiments are rerun
+under a new tag. Section 2.2 says neither way.
+
+### P2. Scale every input of the RL state
+
+Fix D4a, by the recipe in D4's **Fix** paragraph: drop the raw costs, which inputs 3-5
+already carry relative to the initial cost, scale the temperature by its start value and
+the counters by the restart length or the instance size, and either fill the recent
+rewards or remove them. New encoder version, keeping `features_improvement_v3` so the
+frozen models still load. All models retrained.
 
 ## When fixing
 
