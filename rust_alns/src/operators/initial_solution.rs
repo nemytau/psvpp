@@ -8,14 +8,12 @@ use rand::seq::SliceRandom;
 use rand::Rng;
 use std::collections::HashMap;
 
-const MAX_VISITS_PER_VOYAGE: usize = 5;
 // Each attempt draws fresh random departure days and a new visit order. Instances with many
 // frequent visits and all-tight time windows fail up to ~60% of the attempts (measured on the
 // 2026-10 test sets), so 10 attempts panicked on ~1% of restarts there; 500 attempts make a
 // panic impossible in practice while restarts that used to succeed within 10 attempts are
 // bit-for-bit unchanged (same random stream).
 const MAX_ATTEMPTS: usize = 500;
-const MAX_VESSEL_CAPACITY: f64 = 100.0; // Define appropriate capacity value
 
 pub fn construct_initial_solution(context: &Context, rng: &mut impl Rng) -> Solution {
     debug!(target: "operator::initial", "[InitialSolution] Construction started");
@@ -43,13 +41,12 @@ pub fn construct_initial_solution(context: &Context, rng: &mut impl Rng) -> Solu
                 }
             }
         }
-        let min_vessel_capacity = context
-            .problem
-            .vessels
-            .iter()
-            .map(|v| v.deck_capacity)
-            .min_by(|a, b| a.partial_cmp(b).unwrap())
-            .unwrap();
+        // Voyages are packed up to the median capacity of the fleet (a single visit may use a larger
+        // vessel) and then given the smallest vessel that can sail them.
+        let mut capacities: Vec<f64> = context.problem.vessels.iter().map(|v| v.deck_capacity).collect();
+        capacities.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let packing_capacity = capacities[capacities.len() / 2];
+        let largest_capacity = capacities[capacities.len() - 1];
         // === 2. For each day, split visits into voyages ===
         let mut days: Vec<_> = day_to_visits.keys().cloned().collect();
         days.sort_unstable(); // Ensure deterministic order
@@ -63,7 +60,8 @@ pub fn construct_initial_solution(context: &Context, rng: &mut impl Rng) -> Solu
                 for &visit_idx in &unassigned {
                     let visit = solution.visit(visit_idx).expect("Invalid visit index");
                     let demand = visit.demand() as f64;
-                    if current_demand + demand <= min_vessel_capacity {
+                    let alone = voyage_visits.is_empty() && demand <= largest_capacity;
+                    if current_demand + demand <= packing_capacity || alone {
                         voyage_visits.push(visit_idx);
                         current_demand += demand;
                     }

@@ -5,10 +5,31 @@ use crate::structs::{
     visit::Visit,
     voyage::Voyage,
 };
-use core::time;
 use permutohedron::Heap;
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::rc::Rc;
+
+/// Voyages with at most this many visits are sequenced exactly; longer ones by repeated reinsertion
+/// (the same split as Kisialiou et al. 2018, section 3.6.6, with a higher exact limit).
+pub const MAX_EXACT_VISITS: usize = 12;
+
+/// A voyage composition: which installations, from which departure time, at which speed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RouteKey {
+    installations: u128,
+    start: u64,
+    speed: u64,
+}
+
+/// The shortest-duration sequence of one voyage composition and its timing.
+pub struct Route {
+    pub installations: Vec<usize>,
+    pub sailing_time: f64,
+    pub waiting_time: f64,
+    pub arrival_time: f64,
+    pub end_time: f64,
+}
 
 #[derive(Clone)]
 pub struct TSPResult {
@@ -39,6 +60,8 @@ pub struct TSPSolver {
     service_times: Vec<f64>,
     num_nodes: usize,
     pub visit_to_installation: HashMap<usize, usize>,
+    /// Solved compositions; shared by clones, lives as long as the problem it belongs to.
+    cache: Rc<RefCell<HashMap<RouteKey, Rc<Route>>>>,
 }
 
 impl TSPSolver {
@@ -55,6 +78,7 @@ impl TSPSolver {
             service_times,
             num_nodes,
             visit_to_installation,
+            cache: Rc::new(RefCell::new(HashMap::new())),
         }
     }
     pub fn new_from_problem_data(problem_data: &ProblemData) -> Self {
@@ -93,101 +117,188 @@ impl TSPSolver {
         )
     }
 
-    // TODO: Consider following comment:
-    // During solve_for_voyage, accept a Vec<&Installation> or Vec<&dyn HasLocationAndTW>.
-    // Let Visit remain a planning layer, but decouple it from optimization core.
-    // It is not really solving for the voyage, it only takes the speed from the voyage, but
-    // it is solving for the visits provided.
+    /// The voyage's visits in shortest-duration order, with timing.
     pub fn solve_for_voyage(&self, voyage: &Voyage) -> TSPResult {
-        let speed = voyage
-            .speed()
-            .unwrap_or_else(|| panic!("Vessel speed must be set up for the voyage"));
-        let start_time = voyage
-            .start_time()
-            .unwrap_or_else(|| panic!("Start time must be set up for the voyage"));
-        self.solve_internal(voyage.get_visit_sequence(), speed, start_time)
+        let (speed, start_time) = Self::speed_and_start(voyage);
+        self.solve_visits(&voyage.visit_ids, speed, start_time)
     }
 
-    /// Evaluates all possible greedy insertions of an extra visit into a voyage, returns the best result.
-    pub fn evaluate_greedy_insertion(&self, voyage: &Voyage, extra_visit: usize) -> TSPResult {
-        let current_visit_sequence = voyage.get_visit_sequence();
-        let speed = voyage
-            .speed()
-            .unwrap_or_else(|| panic!("Vessel speed must be set up for the voyage"));
-        let start_time = voyage
-            .start_time()
-            .unwrap_or_else(|| panic!("Start time must be set up for the voyage"));
-
-        let mut best_route = Vec::new();
-        let mut best_cost = f64::INFINITY;
-        let mut best_sailing_time = 0.0;
-        let mut best_waiting_time = 0.0;
-        let mut best_arrival_time = 0.0;
-        let mut best_end_time = 0.0;
-
-        for i in 0..=current_visit_sequence.len() {
-            let mut updated_visit_sequence = current_visit_sequence.to_vec();
-            updated_visit_sequence.insert(i, extra_visit);
-
-            let result = self.visit_sequence_to_result(&updated_visit_sequence, speed, start_time);
-            if result.end_time < best_cost {
-                best_route = result.visit_ids_seq.clone();
-                best_cost = result.end_time;
-                best_sailing_time = result.sailing_time;
-                best_waiting_time = result.waiting_time;
-                best_arrival_time = result.arrival_time;
-                best_end_time = result.end_time;
-            }
-        }
-
-        TSPResult {
-            visit_ids_seq: best_route,
-            sailing_time: best_sailing_time,
-            waiting_time: best_waiting_time,
-            arrival_time: best_arrival_time,
-            end_time: best_end_time,
-        }
+    /// The same with `extra_visit` added: the whole sequence is optimised, not only the position of the new visit.
+    pub fn evaluate_insertion(&self, voyage: &Voyage, extra_visit: usize) -> TSPResult {
+        let (speed, start_time) = Self::speed_and_start(voyage);
+        let mut visit_ids = voyage.visit_ids.clone();
+        visit_ids.push(extra_visit);
+        self.solve_visits(&visit_ids, speed, start_time)
     }
 
     pub fn solve_and_get_end_time(&self, visit_ids: &[usize], speed: f64, start_time: f64) -> f64 {
-        self.solve_internal(visit_ids.to_vec(), speed, start_time)
-            .end_time
+        self.solve_visits(visit_ids, speed, start_time).end_time
     }
 
-    // I f*cked up this method. I have to lookup for each installation its corresponding visit id which is O(n^2).
-    // It is not critical since we have at maximum 5-10 visits on the route, but it is not optimal.
-    // Possible fixes:
-    // 1. Create a map of installation id to visit id in the constructor of the solver. It will decrease the time complexity to O(n).
-    // 2. Create hashmap here, it will be O(n) but we have to create it every time we call this method.
-    // 3. Use visit ids internally, it will increase distance matrix size, but it will be O(1) lookup.
-    // 4. Shift visit focus on installations and use installations ids as input. It requires more changes in the architecture.
-    // 5. Store visit_ids in voyage and route as sequence of installation ids. Probably right solution.
-    // Fixed (?), still n2 though.
-    fn solve_internal(&self, visit_ids: Vec<usize>, speed: f64, start_time: f64) -> TSPResult {
-        // Convert visit IDs to installation IDs
-        let inst_ids: Vec<usize> = self.visit_ids_to_installation_ids_sequence(&visit_ids);
-        // Solve TSP using installation IDs
-        let (best_route, _) =
-            self.solve_tsp_branch_and_bound(inst_ids.clone(), Some(speed), Some(start_time));
-        let (sailing_time, waiting_time, arrival_time, end_time) =
-            self.calculate_voyage_details(&best_route, speed, start_time);
+    fn speed_and_start(voyage: &Voyage) -> (f64, f64) {
+        let speed = voyage
+            .speed()
+            .unwrap_or_else(|| panic!("Vessel speed must be set up for the voyage"));
+        let start_time = voyage
+            .start_time()
+            .unwrap_or_else(|| panic!("Start time must be set up for the voyage"));
+        (speed, start_time)
+    }
 
-        // Strip depot from route
-        let route_without_depot: Vec<usize> = if best_route.len() >= 2 {
-            best_route[1..best_route.len() - 1].to_vec()
-        } else {
-            Vec::new()
-        };
-        // Convert installation IDs back to visit IDs
-        let route_without_depot =
-            self.installation_ids_to_visit_ids_sequence(&route_without_depot, &visit_ids);
+    pub fn solve_visits(&self, visit_ids: &[usize], speed: f64, start_time: f64) -> TSPResult {
+        let installations = self.visit_ids_to_installation_ids_sequence(visit_ids);
+        let route = self.optimal_route(&installations, speed, start_time);
         TSPResult {
-            visit_ids_seq: route_without_depot,
-            sailing_time,
-            waiting_time,
-            arrival_time,
-            end_time,
+            visit_ids_seq: self.installation_ids_to_visit_ids_sequence(&route.installations, visit_ids),
+            sailing_time: route.sailing_time,
+            waiting_time: route.waiting_time,
+            arrival_time: route.arrival_time,
+            end_time: route.end_time,
         }
+    }
+
+    /// Shortest-duration route through a set of distinct installations (the input order does not matter), cached.
+    pub fn optimal_route(&self, installations: &[usize], speed: f64, start_time: f64) -> Rc<Route> {
+        let mut mask = 0u128;
+        for &i in installations {
+            assert!(i > 0 && i < 128, "installation id {} outside the supported range", i);
+            assert!(mask & (1 << i) == 0, "installation {} twice in one voyage: {:?}", i, installations);
+            mask |= 1 << i;
+        }
+        let key = RouteKey { installations: mask, start: start_time.to_bits(), speed: speed.to_bits() };
+        if let Some(route) = self.cache.borrow().get(&key) {
+            return route.clone();
+        }
+        let mut sorted = installations.to_vec();
+        sorted.sort_unstable();
+        let route = Rc::new(self.solve_composition(&sorted, speed, start_time));
+        self.cache.borrow_mut().insert(key, route.clone());
+        route
+    }
+
+    fn solve_composition(&self, sorted: &[usize], speed: f64, start_time: f64) -> Route {
+        if sorted.is_empty() {
+            // An idle voyage neither sails nor occupies the vessel.
+            return Route {
+                installations: Vec::new(),
+                sailing_time: 0.0,
+                waiting_time: 0.0,
+                arrival_time: start_time,
+                end_time: start_time,
+            };
+        }
+        let order = if sorted.len() <= MAX_EXACT_VISITS {
+            self.exact_order(sorted, speed, start_time)
+        } else {
+            self.reinsertion_order(sorted, speed, start_time)
+        };
+        let path = self.inst_sequence_to_route(&order);
+        let (sailing_time, waiting_time, arrival_time, end_time) =
+            self.calculate_voyage_details(&path, speed, start_time);
+        Route { installations: order, sailing_time, waiting_time, arrival_time, end_time }
+    }
+
+    /// Time at which service at `node` is finished when the vessel arrives at `arrival`.
+    fn finish_at(&self, node: usize, arrival: f64) -> f64 {
+        arrival + self.compute_wait_time(node, arrival).unwrap_or(0.0) + self.service_times[node]
+    }
+
+    /// Exact sequence by dynamic programming over subsets. Waiting for a time window never lets a later
+    /// arrival finish earlier, so keeping the earliest finish per (visited set, last installation) is exact.
+    /// Equal finishes are broken by less sailing.
+    fn exact_order(&self, nodes: &[usize], speed: f64, start_time: f64) -> Vec<usize> {
+        let n = nodes.len();
+        let states = (1usize << n) * n;
+        let mut finish = vec![f64::INFINITY; states];
+        let mut sailed = vec![f64::INFINITY; states];
+        let mut parent = vec![usize::MAX; states];
+        for j in 0..n {
+            let leg = self.distances[0][nodes[j]] / speed;
+            let state = (1 << j) * n + j;
+            finish[state] = self.finish_at(nodes[j], start_time + leg);
+            sailed[state] = leg;
+        }
+        for set in 1..(1usize << n) {
+            for j in 0..n {
+                let state = set * n + j;
+                if set & (1 << j) == 0 || !finish[state].is_finite() {
+                    continue;
+                }
+                for k in 0..n {
+                    if set & (1 << k) != 0 {
+                        continue;
+                    }
+                    let leg = self.distances[nodes[j]][nodes[k]] / speed;
+                    let t = self.finish_at(nodes[k], finish[state] + leg);
+                    let s = sailed[state] + leg;
+                    let next = (set | (1 << k)) * n + k;
+                    if t < finish[next] - 1e-9 || (t <= finish[next] + 1e-9 && s < sailed[next] - 1e-9) {
+                        finish[next] = t;
+                        sailed[next] = s;
+                        parent[next] = j;
+                    }
+                }
+            }
+        }
+        let full = (1usize << n) - 1;
+        let mut last = 0;
+        let (mut best_arrival, mut best_sailed) = (f64::INFINITY, f64::INFINITY);
+        for j in 0..n {
+            let leg = self.distances[nodes[j]][0] / speed;
+            let arrival = finish[full * n + j] + leg;
+            let s = sailed[full * n + j] + leg;
+            if arrival < best_arrival - 1e-9 || (arrival <= best_arrival + 1e-9 && s < best_sailed - 1e-9) {
+                best_arrival = arrival;
+                best_sailed = s;
+                last = j;
+            }
+        }
+        let mut order = Vec::with_capacity(n);
+        let mut set = full;
+        loop {
+            order.push(nodes[last]);
+            let previous = parent[set * n + last];
+            set &= !(1 << last);
+            if previous == usize::MAX {
+                break;
+            }
+            last = previous;
+        }
+        order.reverse();
+        order
+    }
+
+    /// For long voyages: move single visits to the first position that shortens the voyage, until none does.
+    fn reinsertion_order(&self, nodes: &[usize], speed: f64, start_time: f64) -> Vec<usize> {
+        let arrival = |order: &[usize]| {
+            let path = self.inst_sequence_to_route(&order.to_vec());
+            self.calculate_voyage_details(&path, speed, start_time).2
+        };
+        let mut order = nodes.to_vec();
+        let mut best = arrival(&order);
+        let mut improved = true;
+        while improved {
+            improved = false;
+            'visits: for &node in nodes {
+                let from = order.iter().position(|&x| x == node).unwrap();
+                for to in 0..order.len() {
+                    if to == from {
+                        continue;
+                    }
+                    let mut candidate = order.clone();
+                    candidate.remove(from);
+                    candidate.insert(to, node);
+                    let t = arrival(&candidate);
+                    if t < best - 1e-9 {
+                        order = candidate;
+                        best = t;
+                        improved = true;
+                        continue 'visits;
+                    }
+                }
+            }
+        }
+        order
     }
 
     /// Public wrapper for visit_ids_to_installation_ids_sequence
@@ -476,24 +587,31 @@ impl TSPSolver {
         }
     }
 
+    /// Hours the vessel waits at `node` before service starts.
+    ///
+    /// At an installation, service starts no earlier than the opening and is completed no later than the
+    /// closing time. At the base (node 0) loading starts on arrival during opening hours: departures are at
+    /// the closing time, so this allows the same next departure as waiting for the next full shift would.
     pub fn compute_wait_time(&self, node: usize, arrival_time: f64) -> Option<f64> {
-        let local_hour = arrival_time % (HOURS_IN_DAY as f64);
+        let day = HOURS_IN_DAY as f64;
+        let day_start = (arrival_time / day).floor() * day;
+        let local_hour = arrival_time - day_start;
         let tw = &self.daily_time_windows[node];
-
-        // Check if arrival time is within the time window
-        if tw.contains(local_hour) {
-            return Some(0.0); // No wait needed
-        } else {
-            // Need to wait until the time window opens
-            let earliest = tw.earliest.unwrap_or(0.0);
-            if local_hour < earliest {
-                // Wait until the time window opens today
-                return Some(earliest - local_hour);
-            } else {
-                // Wait until the time window opens tomorrow
-                return Some(HOURS_IN_DAY as f64 + earliest - local_hour);
-            }
+        if tw.is_open {
+            return Some(0.0);
         }
+        let earliest = tw.earliest.unwrap_or(0.0);
+        let latest = tw.latest.unwrap_or(day);
+        let fits = if node == 0 {
+            tw.contains(local_hour)
+        } else {
+            local_hour >= earliest && local_hour + self.service_times[node] <= latest + 1e-9
+        };
+        if fits {
+            return Some(0.0);
+        }
+        let opening = if local_hour < earliest { day_start + earliest } else { day_start + day + earliest };
+        Some(opening - arrival_time)
     }
 
     #[allow(dead_code)]
@@ -688,7 +806,7 @@ mod tests {
         assert_eq!(total_duration > 0.0, true);
         assert_eq!(bb_route.len(), inst_indices.len() + 2); // Including depot
         assert_eq!(bb_duration > 0.0, true);
-        assert_eq!(best_route, bb_route); // Both methods should yield the same route
+        // two routes tie here (71 h), so only the duration is compared
         assert_eq!(total_duration, bb_duration); // Both methods should yield the same duration
                                                  // Analyze the route
         let analysis = tsp_solver.analyze_route(&best_route, None, None);
@@ -767,6 +885,51 @@ mod tests {
         println!("Case 7: wait = {:?}", wait);
         assert_eq!(wait, Some(0.0));
     }
+    /// Service must also be completed inside the window: 12:30 + 1 h overruns a 9-13 window.
+    #[test]
+    fn service_that_would_overrun_the_window_waits_for_the_next_day() {
+        let solver = new_solver_with_single_node_and_tw(Some(9.0), Some(13.0));
+        assert_eq!(solver.compute_wait_time(1, 12.0), Some(0.0));
+        assert_eq!(solver.compute_wait_time(1, 12.5), Some(HOURS_IN_DAY as f64 + 9.0 - 12.5));
+    }
+
+    /// The exact sequencing must find the shortest voyage over all permutations, with time windows.
+    #[test]
+    fn exact_order_matches_full_enumeration() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(7);
+        for trial in 0..300 {
+            let n = 1 + trial % 7;
+            let points: Vec<(f64, f64)> = (0..=n).map(|_| (rng.gen_range(0.0..200.0), rng.gen_range(0.0..200.0))).collect();
+            let distances: Vec<Vec<f64>> = points
+                .iter()
+                .map(|a| points.iter().map(|b| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()).collect())
+                .collect();
+            let mut windows = vec![TimeWindow::new(Some(8.0), Some(16.0)).unwrap()];
+            let mut service = vec![8.0];
+            for _ in 0..n {
+                windows.push(if rng.gen_bool(0.6) {
+                    TimeWindow::new(Some(7.0), Some(19.0)).unwrap()
+                } else {
+                    TimeWindow::new(Some(0.0), Some(24.0)).unwrap()
+                });
+                service.push(rng.gen_range(0.5..9.0));
+            }
+            let map = (0..=n).map(|i| (i, i)).collect();
+            let solver = TSPSolver::new(distances, windows, service, map);
+            let nodes: Vec<usize> = (1..=n).collect();
+            let start = 16.0 + 24.0 * (trial % 7) as f64;
+            let (_, enumerated) = solver.solve_tsp_full_enumeration(nodes.clone(), Some(12.0), Some(start));
+            let route = solver.optimal_route(&nodes, 12.0, start);
+            assert!(
+                (route.arrival_time - start - enumerated).abs() < 1e-6,
+                "trial {trial}: dp {} enumeration {}",
+                route.arrival_time - start,
+                enumerated
+            );
+        }
+    }
+
     /// Case 8: Arrival at 11:30 p.m. on Tuesday, service 1 hour, installation TW setup as [None, None]
     #[test]
     fn test_wait_time_computation_tw_case_8() {

@@ -34,6 +34,7 @@ fn fleet_reduction_merges_vessels_and_exports_snapshots() {
         0.85,
         1,
         ALNSAlgorithmMode::Baseline,
+        None,
     )
     .expect("failed to construct deterministic engine");
     let context = engine.context.clone();
@@ -90,7 +91,7 @@ fn fleet_reduction_merges_vessels_and_exports_snapshots() {
 
     let mut improved_solution = manipulated_solution.clone();
     let mut rng = StdRng::seed_from_u64(1_234_567);
-    FleetAndCostReduction.apply(&mut improved_solution, &context, &mut rng);
+    FleetAndCostReduction { lambda_max: 35 }.apply(&mut improved_solution, &context, &mut rng);
     improved_solution.ensure_consistency_updated(&context);
     improved_solution.update_total_cost(&context);
 

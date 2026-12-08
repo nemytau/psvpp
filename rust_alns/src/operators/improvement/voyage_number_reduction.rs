@@ -1,88 +1,75 @@
-// Implements the voyage number reduction improvement operator
-// See: user prompt for algorithm description
+//! Number of voyages reduction (Kisialiou et al. 2018, section 3.6.2).
+//!
+//! For each voyage, try to move all its visits into the other voyages with deep greedy insertion (the cheapest
+//! visit first). Among the voyages that can be emptied, remove the one that raises the cost least, even if the
+//! cost goes up: the point is to free vessel time for the fleet reduction that follows. Repeat while a voyage
+//! can be removed.
 
 use crate::operators::traits::ImprovementOperator;
 use crate::structs::{context::Context, solution::Solution};
 use rand::RngCore;
 
 pub struct VoyageNumberReduction {
+    /// Kept for the operator variants' names; deep greedy insertion needs only the cheapest candidate.
     pub search_k: usize,
+}
+
+impl VoyageNumberReduction {
+    /// The solution without `voyage_id`, if all its visits fit elsewhere.
+    fn without_voyage(solution: &Solution, context: &Context, voyage_id: usize, visit_ids: &[usize]) -> Option<Solution> {
+        let mut candidate = solution.clone();
+        candidate.unassign_visits(visit_ids);
+        // drops the emptied voyage, so nothing can be moved back into it
+        candidate.ensure_consistency_updated(context);
+        debug_assert!(candidate.voyages.iter().all(|v| v.borrow().id != voyage_id));
+        let mut remaining = visit_ids.to_vec();
+        while !remaining.is_empty() {
+            let (visit_id, target) = remaining
+                .iter()
+                .filter_map(|&v| {
+                    candidate
+                        .top_k_visit_insertion_costs(context, v, 1)
+                        .first()
+                        .map(|&(voyage, cost)| (v, voyage, cost))
+                })
+                .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap())
+                .map(|(v, voyage, _)| (v, voyage))?;
+            candidate.greedy_insert_visit(visit_id, target, context).ok()?;
+            candidate.ensure_schedule_is_updated();
+            remaining.retain(|&v| v != visit_id);
+        }
+        candidate.ensure_consistency_updated(context);
+        Some(candidate)
+    }
 }
 
 impl ImprovementOperator for VoyageNumberReduction {
     fn apply(&self, solution: &mut Solution, context: &Context, _rng: &mut dyn RngCore) {
-        // Ensure schedule is up-to-date
-        solution.ensure_schedule_is_updated();
+        solution.ensure_consistency_updated(context);
         loop {
-            // 1. For each voyage, try to relocate all its visits to other voyages using deep greedy insertion
-            let mut best_voyage: Option<(usize, f64, Vec<(usize, usize)>)> = None; // (voyage_id, cost_increase, relocations)
-            let mut any_found = false;
-            for voyage_cell in &solution.voyages {
-                let voyage = voyage_cell.borrow();
-                if voyage.visit_ids.is_empty() {
-                    continue;
-                }
-                let voyage_id = voyage.id;
-                let visit_ids = voyage.visit_ids.clone();
-                drop(voyage);
-                // Try to relocate all visits
-                let mut temp_solution = solution.clone();
-                let mut relocations = Vec::new();
-                let mut feasible = true;
-                temp_solution.unassign_visits(&visit_ids);
-                temp_solution.ensure_schedule_is_updated(); // <-- Fix: update schedule after unassign
-                for &visit_id in &visit_ids {
-                    // Ensure schedule is up-to-date before each insertion cost calculation
-                    temp_solution.ensure_schedule_is_updated();
-                    // Find best feasible insertion: top_k_visit_insertion_costs ranks all
-                    // candidate voyages by insertion cost and returns the search_k cheapest.
-                    // Higher search_k = broader search (considers more voyages); lower = faster
-                    // but may miss better insertions.
-                    let candidates = temp_solution.top_k_visit_insertion_costs(context, visit_id, self.search_k);
-                    let best_insertion = candidates
-                        .into_iter()
-                        .find(|(cand_voyage_id, _)| *cand_voyage_id != voyage_id);
-                    if let Some((target_voyage, _)) = best_insertion {
-                        // Insert visit into target voyage
-                        if temp_solution
-                            .greedy_insert_visit(visit_id, target_voyage, context)
-                            .is_ok()
-                        {
-                            relocations.push((visit_id, target_voyage));
-                        } else {
-                            feasible = false;
-                            break;
-                        }
-                    } else {
-                        feasible = false;
-                        break;
-                    }
-                }
-                if feasible {
-                    any_found = true;
-                    temp_solution.ensure_consistency_updated(context);
-                    let cost_increase = temp_solution.cost_with_context(context)
-                        - solution.cost_with_context(context);
-                    if best_voyage.is_none() || cost_increase < best_voyage.as_ref().unwrap().1 {
-                        best_voyage = Some((voyage_id, cost_increase, relocations));
+            let current_cost = solution.cost_with_context(context);
+            let voyages: Vec<(usize, Vec<usize>)> = solution
+                .voyages
+                .iter()
+                .map(|cell| {
+                    let voyage = cell.borrow();
+                    (voyage.id, voyage.visit_ids.clone())
+                })
+                .filter(|(_, visits)| !visits.is_empty())
+                .collect();
+            let mut best: Option<(f64, Solution)> = None;
+            for (voyage_id, visit_ids) in &voyages {
+                if let Some(candidate) = Self::without_voyage(solution, context, *voyage_id, visit_ids) {
+                    let increase = candidate.cost_with_context(context) - current_cost;
+                    if best.as_ref().map_or(true, |(least, _)| increase < *least) {
+                        best = Some((increase, candidate));
                     }
                 }
             }
-            // 2. If no voyage can be removed, break
-            if !any_found || best_voyage.is_none() {
-                break;
+            match best {
+                Some((_, candidate)) => *solution = candidate,
+                None => break,
             }
-            // 3. Apply the best relocation to the real solution
-            let (_voyage_id, _cost_increase, relocations) = best_voyage.unwrap();
-            // Remove all visits from the voyage
-            let visit_ids: Vec<usize> = relocations.iter().map(|(visit_id, _)| *visit_id).collect();
-            solution.unassign_visits(&visit_ids);
-            // Insert each visit into its new voyage
-            for (visit_id, target_voyage) in relocations {
-                let _ = solution.greedy_insert_visit(visit_id, target_voyage, context);
-            }
-            // Remove empty voyages and update consistency
-            solution.ensure_consistency_updated(context);
         }
     }
 }

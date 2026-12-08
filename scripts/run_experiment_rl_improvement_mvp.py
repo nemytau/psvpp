@@ -375,14 +375,16 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--policy",
-        choices=("ppo", "random", "fixed"),
+        choices=("ppo", "random", "fixed", "mix"),
         default="ppo",
         help=(
             "Non-learned control policies evaluated through the exact same RL eval loop: "
-            "'random' samples a uniform action each step, 'fixed' always plays --fixed-action. "
-            "Both skip training and need no --model-path."
+            "'random' samples a uniform action each step, 'fixed' always plays --fixed-action, 'mix' samples every step "
+            "from the state-independent probabilities in --mix-path (a trained policy's average mix). "
+            "All skip training and need no --model-path."
         ),
     )
+    parser.add_argument("--mix-path", default=None, help="JSON with the action probabilities of --policy mix")
     parser.add_argument(
         "--fixed-action",
         type=int,
@@ -407,19 +409,29 @@ def parse_args() -> argparse.Namespace:
 
 
 class _ControlPolicy:
-    """Stand-in for a PPO model exposing only `predict`, for random/fixed control policies."""
+    """Stand-in for a PPO model exposing only `predict`, for random / fixed / fixed-mix control policies."""
 
-    def __init__(self, kind: str, n_actions: int, fixed_action: Optional[int], seed: int) -> None:
+    def __init__(self, kind: str, n_actions: int, fixed_action: Optional[int], seed: int, mix_path: Optional[str] = None) -> None:
         self.kind = kind
         self.n_actions = int(n_actions)
         self.fixed_action = fixed_action
         self._rng = np.random.default_rng(seed)
         if kind == "fixed" and (fixed_action is None or not 0 <= fixed_action < self.n_actions):
             raise RuntimeError(f"--fixed-action must be in [0, {self.n_actions}) for --policy fixed")
+        self.probabilities = None
+        if kind == "mix":
+            if not mix_path:
+                raise RuntimeError("--policy mix needs --mix-path (scripts/estimate_action_mix.py)")
+            probabilities = np.asarray(json.loads(Path(mix_path).read_text())["probabilities"], dtype=float)
+            if probabilities.shape != (self.n_actions,) or abs(probabilities.sum() - 1.0) > 1e-6:
+                raise RuntimeError(f"{mix_path}: expected {self.n_actions} probabilities summing to 1")
+            self.probabilities = probabilities / probabilities.sum()
 
     def predict(self, obs, deterministic: bool = True):
         if self.kind == "fixed":
             return np.array(self.fixed_action), None
+        if self.kind == "mix":
+            return np.array(int(self._rng.choice(self.n_actions, p=self.probabilities))), None
         return np.array(int(self._rng.integers(self.n_actions))), None
 
 
@@ -629,6 +641,7 @@ def run_policy_episode(
 # constant no-state encoder). See docs/EXPERIMENTS.md, "Timing protocol and RL decision overhead".
 NATIVE_FORWARD_US = {
     (45, 48): 4.64,   # features_improvement_v3 + op_triple_v2
+    (64, 48): 4.95,   # features_v4 + op_triple_v2 (measured 2026-12-08; (45, 48) re-measured at 4.67)
     (45, 5): 3.59,    # improvement_chain_v2
     (45, 288): 9.84,  # op_triple_many_v1
     (1, 48): 3.15,    # features_null_v1
@@ -687,6 +700,11 @@ def _collect_git_metadata(repo: Path) -> Dict[str, Any]:
     commit = _safe_git_output(repo, ["rev-parse", "HEAD"])
     branch = _safe_git_output(repo, ["rev-parse", "--abbrev-ref", "HEAD"])
     status = _safe_git_output(repo, ["status", "--porcelain"])
+    deployed = repo / "GIT_COMMIT"   # written by scripts/server/deploy.sh: the server has no .git
+    if commit is None and deployed.exists():
+        text = deployed.read_text()
+        return {"commit": text.split()[1] if text.startswith("commit:") else None, "branch": None,
+                "is_dirty": "uncommitted changes:\n  none" not in text, "status_porcelain": [], "deploy_record": text}
     return {
         "commit": commit,
         "branch": branch,
@@ -1314,6 +1332,7 @@ def main() -> None:
             n_actions=int(action_space_trace["space_n"]),
             fixed_action=args.fixed_action,
             seed=int(args.seed),
+            mix_path=args.mix_path,
         )
     elif args.skip_training:
         if not args.model_path:

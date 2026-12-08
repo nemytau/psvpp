@@ -513,12 +513,14 @@ class ALNSEnvironment(gym.Env):
             # (first reset initializes to 0, subsequent ones increment)
             pass  # Keep current restart number if explicitly set, otherwise it gets incremented in step()
         
-        # Use provided seed or compute from base seed + restart number
+        # The caller's seed (evaluation: one per restart) or, in training, a new one for every episode, so that
+        # episodes on the same instance start from different initial schedules and engine random streams.
         if seed is not None:
             episode_seed = seed
+        elif options and "restart_index" in options:
+            episode_seed = self.seed + self.current_restart * 10000
         else:
-            # Derive unique seed for each restart to get different initial solutions
-            episode_seed = self.seed + (self.current_restart * 10000)
+            episode_seed = self.seed + self._episode_counter * 10007
         
         selected_problem = self._choose_problem_instance(episode_seed, options)
         self.current_problem_instance = selected_problem

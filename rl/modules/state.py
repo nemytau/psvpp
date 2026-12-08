@@ -657,3 +657,78 @@ class AllGroupsStateEncoder(BaseStateEncoder):
 
     def encode(self, result: Optional[Dict[str, Any]], env: Any) -> np.ndarray:
         return np.concatenate([p.encode(result, env) for p in self._parts]).astype(np.float32)
+
+
+@register_state("features_v4")
+class FinalStateEncoder(BaseStateEncoder):
+    """State of the final experiment (2026-12): every input is of order one and none is constant.
+
+    Replaces features_improvement_v3, whose raw costs saturated the network (docs/KNOWN_BUGS.md, D4). Groups:
+    instance descriptors (features_instance_v1), search process (features_search_v1 plus the repair operators'
+    track record), the current solution, and the fleet mix of the heterogeneous fleet.
+    """
+
+    version = "4.0"
+
+    def __init__(self) -> None:
+        self._instance = InstanceOnlyStateEncoder()
+        self._search = SearchProcessStateEncoder()
+        self._metrics_helper = OperatorFeatureStateEncoder()
+        self._repair_track = [0.5] * len(_REPAIR_FAMILIES)
+        # two search inputs are always 0 with op_triple_v2 (no "skip improvement" action, no high-removal operators)
+        self._dead_search_inputs = [22, 23]
+        self.dim = (InstanceOnlyStateEncoder.DIM + SearchProcessStateEncoder.DIM - len(self._dead_search_inputs)
+                    + len(_REPAIR_FAMILIES) + 13 + 4)
+        self._space = spaces.Box(low=-np.inf, high=np.inf, shape=(self.dim,), dtype=np.float32)
+
+    def space(self) -> spaces.Box:
+        return self._space
+
+    def encode(self, result: Optional[Dict[str, Any]], env: Any) -> np.ndarray:
+        is_step = bool(result) and "raw_action_index" in result
+        if not is_step:
+            self._repair_track = [0.5] * len(_REPAIR_FAMILIES)
+        else:
+            improved = 1.0 if str(result.get("acceptance_type", "")) == "improvement" else 0.0
+            for i, hit in enumerate(_family_one_hot(result.get("repair_operator_name"), _REPAIR_FAMILIES)):
+                if hit:
+                    self._repair_track[i] += SearchProcessStateEncoder.TRACK_EMA * (improved - self._repair_track[i])
+
+        m = self._metrics_helper._resolve_metrics(result, env)
+        total = float(m.get("total_cost", 0.0))
+        best = float(m.get("best_cost", total))
+        initial = float(m.get("initial_cost", getattr(env, "initial_cost", 0.0) or 0.0)) or max(total, 1.0)
+        stats: Dict[str, float] = getattr(env, "current_instance_stats", {}) or {}
+        visits = max(float(stats.get("total_visits", 0.0)), 1.0)
+        fleet = max(float(stats.get("num_vessels", 0.0)), 1.0)
+        solution = [
+            total / initial,
+            best / initial,
+            (total - best) / max(best, 1e-9),
+            float(m.get("fixed_cost", 0.0)) / max(total, 1e-9),
+            float(m.get("num_voyages", 0.0)) / visits,
+            float(m.get("num_vessels_used", 0.0)) / fleet * 3.0,
+            float(m.get("avg_voyage_utilization", 0.0)) / 10.0,
+            float(m.get("avg_vessel_load_utilization", 0.0)),
+            float(m.get("min_vessel_load_utilization", 0.0)),
+            float(m.get("max_vessel_load_utilization", 0.0)),
+            float(m.get("avg_vessel_time_utilization", 0.0)),
+            float(m.get("min_vessel_time_utilization", 0.0)),
+            float(m.get("max_vessel_time_utilization", 0.0)),
+        ]
+        used = [float(v) for v in m.get("vessels_used_by_class", []) or []]
+        available = [float(v) for v in m.get("vessels_by_class", []) or []]
+        by_class = [u / a if a else 0.0 for u, a in zip(used, available)]
+        mix = (by_class + [0.0] * 3)[:3]
+        chosen = sum(used)
+        largest_share = used[-1] / chosen if chosen and used else 0.0
+        values = np.concatenate([
+            self._instance.encode(result, env),
+            np.delete(self._search.encode(result, env), self._dead_search_inputs),
+            np.array(self._repair_track, dtype=np.float32),
+            np.clip(np.array(solution, dtype=np.float32), -2.0, 2.0),
+            np.array(mix + [largest_share], dtype=np.float32),
+        ]).astype(np.float32)
+        assert values.shape == (self.dim,), values.shape
+        return np.nan_to_num(values, nan=0.0, posinf=2.0, neginf=-2.0)
+

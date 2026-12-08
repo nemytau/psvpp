@@ -24,9 +24,10 @@ impl Solution {
     // Assumed that voyage is feasible and insertion is valid
     pub fn add_voyage(&mut self, voyage: Voyage) {
         self.schedule.assign_voyage(&voyage, &self._visits);
+        let day = voyage.departure_day.expect("voyage without a departure day");
         for visit_id in &voyage.visit_ids {
             let visit = self._visits.get_mut(*visit_id).expect("Invalid visit_id");
-            visit.assign_to_voyage(voyage.id());
+            visit.assign_to_voyage(voyage.id(), day);
         }
         self.voyages.push(RefCell::new(voyage));
         self.schedule.set_need_update(true);
@@ -178,62 +179,48 @@ impl Solution {
             }
         }
 
-        // Check spread of departures constraint
+        // Capacity of the vessel that sails each voyage
+        for voyage_cell in &self.voyages {
+            let voyage = voyage_cell.borrow();
+            let load: u32 = voyage.visit_ids.iter().map(|&v| self._visits[v].demand()).sum();
+            let fits = voyage
+                .vessel_id
+                .and_then(|id| context.problem.vessels.get(id))
+                .map_or(false, |vessel| load as f64 <= vessel.deck_capacity);
+            if !fits {
+                log::debug!("Infeasible: voyage {} load {} on vessel {:?}", voyage.id, load, voyage.vessel_id);
+                return false;
+            }
+        }
+
+        // Spread of departures, taken from the days of the voyages that hold the visits
         use crate::structs::constants::DAYS_IN_PERIOD;
-        for (installation_id, departures) in &self.schedule.departures_by_installation {
-            let installation = match context.problem.get_installation_by_id(*installation_id) {
-                Some(inst) => inst,
+        let period = DAYS_IN_PERIOD as i32;
+        let mut days_by_installation: std::collections::HashMap<usize, Vec<i32>> =
+            std::collections::HashMap::new();
+        for voyage_cell in &self.voyages {
+            let voyage = voyage_cell.borrow();
+            let Some(day) = voyage.departure_day else { return false };
+            for &visit_id in &voyage.visit_ids {
+                days_by_installation
+                    .entry(self._visits[visit_id].installation_id())
+                    .or_default()
+                    .push(day as i32);
+            }
+        }
+        for (installation_id, days) in &days_by_installation {
+            let spread = match context.problem.get_installation_by_id(*installation_id) {
+                Some(installation) => installation.departure_spread as i32,
                 None => continue,
             };
-            let spread = installation.departure_spread as i32;
-            let period = DAYS_IN_PERIOD as i32;
-
-            // Check all pairs of visits to this installation
-            let departure_visits: Vec<_> = departures
-                .iter()
-                .filter_map(|&visit_id| self.visit(visit_id))
-                .filter_map(|visit| visit.departure_day.map(|day| (visit.id(), day)))
-                .collect();
-
-            for (i, (visit_a_id, day_a)) in departure_visits.iter().enumerate() {
-                for (visit_b_id, day_b) in departure_visits.iter().skip(i + 1) {
-                    // Calculate cyclic difference between departure days
-                    let diff = (*day_a as i32 - *day_b as i32)
-                        .abs()
-                        .min(period - (*day_a as i32 - *day_b as i32).abs());
-                    if diff < spread {
-                        log::debug!("Infeasible: Visits {} and {} to installation {} violate spread constraint (days {} and {}, diff={}, required spread={})", 
-                                visit_a_id, visit_b_id, installation_id, day_a, day_b, diff, spread);
-
-                        // Temporary debug output: show all voyages with starting days and route sequences
-                        log::debug!("=== DEBUG: All voyages in solution ===");
-                        for voyage_cell in &self.voyages {
-                            let voyage = voyage_cell.borrow();
-                            if !voyage.visit_ids.is_empty() {
-                                let vessel_id = voyage.vessel_id.unwrap_or(999);
-                                let departure_day = voyage.departure_day.unwrap_or(999);
-                                let route_sequence: Vec<String> = voyage
-                                    .visit_ids
-                                    .iter()
-                                    .map(|&vid| {
-                                        if let Some(visit) = self.visit(vid) {
-                                            format!("V{}(I{})", vid, visit.installation_id())
-                                        } else {
-                                            format!("V{}(?)", vid)
-                                        }
-                                    })
-                                    .collect();
-                                log::debug!(
-                                    "Voyage {}: Vessel={}, Day={}, Route=[{}]",
-                                    voyage.id,
-                                    vessel_id,
-                                    departure_day,
-                                    route_sequence.join(" -> ")
-                                );
-                            }
-                        }
-                        log::debug!("=== END DEBUG OUTPUT ===");
-
+            for (i, day_a) in days.iter().enumerate() {
+                for day_b in days.iter().skip(i + 1) {
+                    let diff = (day_a - day_b).abs();
+                    if diff.min(period - diff) < spread {
+                        log::debug!(
+                            "Infeasible: installation {} departures on days {} and {} (spread {})",
+                            installation_id, day_a, day_b, spread
+                        );
                         return false;
                     }
                 }
@@ -266,10 +253,10 @@ impl Solution {
         let mut state_updates = 0;
         for voyage_cell in &self.voyages {
             let mut voyage = voyage_cell.borrow_mut();
-            // Only update route/timing if route_dirty is set (do NOT re-optimize route if not needed)
+            // A changed voyage is re-sequenced (cached by composition, so this is cheap)
             if voyage.route_dirty {
-                // Update timing and metadata using the current visit_ids order, do not solve TSP
-                voyage.update_details(&context.tsp_solver);
+                let result = context.tsp_solver.solve_for_voyage(&voyage);
+                voyage.apply_tsp_result(result);
                 route_updates += 1;
             }
             // Always update load and other state if state_dirty is set
@@ -321,7 +308,40 @@ impl Solution {
         self._visits.iter().filter(|v| !v.is_assigned).collect()
     }
 
-    /// Returns the top-k cheapest feasible insertion costs for a visit.
+    /// Whether a vessel already has a voyage with visits (its weekly charter is then paid).
+    pub fn vessels_in_use(&self, context: &Context) -> Vec<bool> {
+        let mut used = vec![false; context.problem.vessels.len()];
+        for voyage_cell in &self.voyages {
+            let voyage = voyage_cell.borrow();
+            if let Some(id) = voyage.vessel_id {
+                if !voyage.visit_ids.is_empty() && id < used.len() {
+                    used[id] = true;
+                }
+            }
+        }
+        used
+    }
+
+    /// Fuel cost of a voyage: sailing at the sailing rate, waiting and servicing at the standby rate.
+    pub fn voyage_variable_cost(
+        &self,
+        context: &Context,
+        vessel_id: usize,
+        sailing_time: f64,
+        waiting_time: f64,
+        visit_ids: &[usize],
+    ) -> f64 {
+        if visit_ids.is_empty() {
+            return 0.0;
+        }
+        let vessel = &context.problem.vessels[vessel_id];
+        let service_time: f64 = visit_ids.iter().map(|&v| self._visits[v].service_time()).sum();
+        (sailing_time * vessel.fcs + (waiting_time + service_time) * vessel.fcw) * context.problem.fuel_price()
+    }
+
+    /// Returns the top-k cheapest feasible insertions of a visit as (voyage id, increase of the solution cost).
+    /// The increase is the change in fuel cost of the re-sequenced voyage, plus the weekly charter when the
+    /// voyage belongs to a vessel that is not used yet (Kisialiou et al. 2018, section 3.5.1).
     ///
     /// # Schedule Consistency
     /// The caller is responsible for ensuring the schedule is up-to-date before calling this function.
@@ -336,120 +356,97 @@ impl Solution {
             !self.schedule.needs_update(),
             "Schedule must be up-to-date before calling top_k_visit_insertion_costs."
         );
+        let used = self.vessels_in_use(context);
         let mut costs = Vec::new();
         for voyage_cell in self.voyages.iter() {
             let voyage = voyage_cell.borrow();
-            if !self.visit_insertion_is_possible(context, visit, voyage.id) {
+            if !self.insertion_respects_constraints(context, visit, &voyage) {
                 continue;
             }
-            let tsp_result = context
-                .tsp_solver
-                .evaluate_greedy_insertion(&*voyage, visit);
-            let new_start = voyage.start_time().unwrap_or(0.0);
-            let new_end = tsp_result.end_time;
             let vessel_id = match voyage.vessel_id {
                 Some(id) => id,
                 None => continue,
             };
-
-            if self.overlaps_with_real_voyages(vessel_id, voyage.id, new_start, new_end) {
+            let result = context.tsp_solver.evaluate_insertion(&voyage, visit);
+            let start = voyage.start_time().unwrap_or(0.0);
+            if self.overlaps_with_real_voyages(vessel_id, voyage.id, start, result.end_time) {
                 continue;
             }
-
-            let cost = voyage.added_cost_from_result(&tsp_result, context);
-            costs.push((voyage.id(), cost));
+            let new_cost = self.voyage_variable_cost(
+                context, vessel_id, result.sailing_time, result.waiting_time, &result.visit_ids_seq,
+            );
+            let old_cost = self.voyage_variable_cost(
+                context,
+                vessel_id,
+                voyage.sailing_time.unwrap_or(0.0),
+                voyage.waiting_time.unwrap_or(0.0),
+                &voyage.visit_ids,
+            );
+            let charter = if used[vessel_id] { 0.0 } else { context.problem.vessels[vessel_id].cost };
+            costs.push((voyage.id(), new_cost - old_cost + charter));
         }
         costs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
         costs.truncate(k);
         costs
     }
 
-    // Same installation not visited on the same day, spread of departures not violated.
+    /// Capacity, one visit per installation in a voyage, and spread of departures for this insertion.
+    /// Vessel time overlaps are checked separately, because they depend on the new voyage duration.
     pub fn visit_insertion_is_possible(
         &self,
         context: &Context,
         visit_id: usize,
         voyage_id: usize,
     ) -> bool {
-        let visit = match self.visit(visit_id) {
-            Some(v) => v,
-            None => return false,
-        };
-        let voyage = match self.voyages.iter().find_map(|v| {
-            let v = v.borrow();
-            if v.id == voyage_id {
-                Some(v)
-            } else {
-                None
-            }
-        }) {
-            Some(v) => v,
-            None => return false,
-        };
-        let installation_id = visit.installation_id();
-        let departure_day = match visit.departure_day {
-            Some(day) => day,
-            None => return false, // Can't check spread if no departure day
-        };
-        if voyage
-            .visit_ids
+        self.voyages
             .iter()
-            .any(|&vid| self._visits[vid].installation_id() == installation_id)
-        {
+            .map(|v| v.borrow())
+            .find(|v| v.id == voyage_id)
+            .map_or(false, |voyage| self.insertion_respects_constraints(context, visit_id, &voyage))
+    }
+
+    fn insertion_respects_constraints(&self, context: &Context, visit_id: usize, voyage: &Voyage) -> bool {
+        let Some(visit) = self.visit(visit_id) else { return false };
+        let installation_id = visit.installation_id();
+        if voyage.visit_ids.iter().any(|&v| self._visits[v].installation_id() == installation_id) {
             return false;
         }
-        // Get the installation to check spread
-        let installation = match context.problem.get_installation_by_id(installation_id) {
-            Some(inst) => inst,
-            None => return false,
+        let Some(vessel) = voyage.vessel_id.and_then(|id| context.problem.vessels.get(id)) else {
+            return false;
+        };
+        let load: u32 = voyage.visit_ids.iter().map(|&v| self._visits[v].demand()).sum();
+        if (load + visit.demand()) as f64 > vessel.deck_capacity {
+            return false;
+        }
+        let Some(day) = voyage.departure_day else { return false };
+        self.spread_allows(context, visit_id, day, &[])
+    }
+
+    /// Whether `visit_id` may sail on `day`, given the days of the other assigned visits of its installation.
+    /// Visits in `ignored` (being moved by the same exchange) are left out.
+    pub fn spread_allows(&self, context: &Context, visit_id: usize, day: usize, ignored: &[usize]) -> bool {
+        let installation_id = self._visits[visit_id].installation_id();
+        let Some(installation) = context.problem.get_installation_by_id(installation_id) else {
+            return false;
         };
         let spread = installation.departure_spread as i32;
         let period = crate::structs::constants::DAYS_IN_PERIOD as i32;
-        // Check all other visits to this installation
-        if let Some(departures) = self
-            .schedule
-            .departures_by_installation
-            .get(&installation_id)
-        {
-            for &other_visit_id in departures {
-                if other_visit_id == visit_id {
-                    continue;
-                }
-                if let Some(other_visit) = self.visit(other_visit_id) {
-                    if let Some(other_day) = other_visit.departure_day {
-                        // Cyclic difference
-                        let diff = (departure_day as i32 - other_day as i32)
-                            .abs()
-                            .min(period - (departure_day as i32 - other_day as i32).abs());
-                        if diff < spread {
-                            return false;
-                        }
-                    }
-                }
-            }
+        // the visits of one installation have consecutive ids
+        let mut first = visit_id;
+        while first > 0 && self._visits[first - 1].installation_id() == installation_id {
+            first -= 1;
         }
-        // Prevent inserting the same installation twice in the voyage
-        // Check vessel capacity
-        let vessel_id = match voyage.vessel_id {
-            Some(id) => id,
-            None => return false,
-        };
-        let vessel = match context.problem.vessels.get(vessel_id) {
-            Some(v) => v,
-            None => return false,
-        };
-        // TODO: Voyage's load is calculated from scratch, not from the current state. It prevents problems, but it is not the place to do.
-        // I might change it to first check if it is updated, and if not, calculate it.
-        let current_load: u32 = voyage
-            .visit_ids
+        self._visits[first..]
             .iter()
-            .map(|vid| self._visits[*vid].demand())
-            .sum();
-        let visit_demand = visit.demand();
-        if (current_load + visit_demand) as f64 > vessel.deck_capacity {
-            return false;
-        }
-        true
+            .take_while(|other| other.installation_id() == installation_id)
+            .filter(|other| other.is_assigned && other.id() != visit_id && !ignored.contains(&other.id()))
+            .all(|other| match other.departure_day {
+                Some(other_day) => {
+                    let diff = (day as i32 - other_day as i32).abs();
+                    diff.min(period - diff) >= spread
+                }
+                None => true,
+            })
     }
 
     pub fn greedy_insert_visit(
@@ -464,41 +461,19 @@ impl Solution {
             .find(|v| v.borrow().id == voyage_id)
             .ok_or_else(|| format!("Voyage {} not found", voyage_id))?;
 
-        {
+        let day = {
             let mut voyage = voyage_cell.borrow_mut();
-            let result = context
-                .tsp_solver
-                .evaluate_greedy_insertion(&*voyage, visit_id);
+            let result = context.tsp_solver.evaluate_insertion(&voyage, visit_id);
             voyage.apply_tsp_result(result);
             // Update the voyage load after insertion
             self.update_voyage_load(&mut voyage);
-        }
+            voyage.departure_day.ok_or_else(|| format!("Voyage {} has no departure day", voyage_id))?
+        };
         let visit = self
             .visit_mut(visit_id)
             .ok_or_else(|| format!("Visit {} not found", visit_id))?;
-        visit.assign_to_voyage(voyage_id);
+        visit.assign_to_voyage(voyage_id, day);
         self.schedule.set_need_update(true);
-        Ok(())
-    }
-
-    pub fn optimal_insert_visit(
-        &mut self,
-        _visit_id: usize,
-        _voyage_id: usize,
-        _context: &Context,
-    ) -> Result<(), String> {
-        // let voyage_cell = self
-        //     .voyages
-        //     .iter()
-        //     .find(|v| v.borrow().id == voyage_id)
-        //     .ok_or_else(|| format!("Voyage {} not found", voyage_id))?;
-        // let mut voyage = voyage_cell.borrow_mut();
-        // voyage.add_visit(visit_id);
-        // self.optimize_voyage_route(&mut *voyage, context);
-        // self.update_voyage_load(&mut *voyage);
-        // let visit = self.visit_mut(visit_id)
-        //     .ok_or_else(|| format!("Visit {} not found", visit_id))?;
-        // visit.assign_to_voyage(voyage_id);
         Ok(())
     }
 
@@ -543,68 +518,40 @@ impl Solution {
         &self.schedule
     }
 
-    /// Adds one idle vessel (completely unused) and fills it with empty voyages for all days.
-    /// Also fills all other vessels' free days with empty voyages.
+    /// Adds the unused vessel with the largest deck capacity (ties: lower charter, then lower id), as in
+    /// Kisialiou et al. (2018), section 3.4, and gives it and every used vessel an empty voyage on each day
+    /// without a departure.
     pub fn add_idle_vessel_and_add_empty_voyages(&mut self, context: &Context) {
         use crate::structs::constants::DAYS_IN_PERIOD;
-        let mut vessel_has_voyage = vec![false; context.problem.vessels.len()];
+        self.ensure_schedule_is_updated();
+        let vessels = &context.problem.vessels;
+        let mut has_voyage = vec![false; vessels.len()];
         for voyage_cell in &self.voyages {
-            let voyage = voyage_cell.borrow();
-            if let Some(vessel_id) = voyage.vessel_id {
-                if vessel_id < vessel_has_voyage.len() {
-                    vessel_has_voyage[vessel_id] = true;
+            if let Some(id) = voyage_cell.borrow().vessel_id {
+                if id < has_voyage.len() {
+                    has_voyage[id] = true;
                 }
             }
         }
-        // Find one completely unused vessel
-        let maybe_idle_vessel = vessel_has_voyage.iter().position(|&used| !used);
-        if let Some(idle_vessel_id) = maybe_idle_vessel {
-            for day in 0..DAYS_IN_PERIOD {
-                let mut voyage = Voyage::empty();
-                voyage.vessel_id = Some(idle_vessel_id);
-                voyage.departure_day = Some(day as usize);
-                if let Some(vessel) = context.problem.vessels.get(idle_vessel_id) {
-                    voyage.voyage_speed = Some(vessel.speed);
-                }
-                voyage.sailing_time = Some(0.0);
-                voyage.waiting_time = Some(0.0);
-                let start_time = voyage.start_time().unwrap_or(0.0);
-                voyage.arrival_time = Some(start_time);
-                voyage.end_time_at_base = Some(start_time);
-                voyage.load = Some(0);
-                self.schedule.assign_voyage(&voyage, &self._visits);
-                self.voyages.push(std::cell::RefCell::new(voyage));
-            }
-            vessel_has_voyage[idle_vessel_id] = true;
+        let idle = (0..vessels.len()).filter(|&v| !has_voyage[v]).min_by(|&a, &b| {
+            vessels[b].deck_capacity
+                .partial_cmp(&vessels[a].deck_capacity)
+                .unwrap()
+                .then(vessels[a].cost.partial_cmp(&vessels[b].cost).unwrap())
+                .then(a.cmp(&b))
+        });
+        if let Some(id) = idle {
+            has_voyage[id] = true;
         }
-        // For all other vessels, fill their free days with empty voyages
-        for (vessel_id, &used) in vessel_has_voyage.iter().enumerate() {
-            if !used {
-                continue;
-            } // skip the newly added idle vessel (already filled)
-            let mut assigned_days = std::collections::HashSet::new();
-            for day in 0..DAYS_IN_PERIOD {
-                let day_usize = day as usize;
-                if self
-                    .schedule
-                    .vessel_day_voyages
-                    .get(&(vessel_id, day_usize))
-                    .is_some()
-                {
-                    assigned_days.insert(day_usize);
-                }
-            }
-            for day in 0..DAYS_IN_PERIOD {
-                let day_usize = day as usize;
-                if assigned_days.contains(&day_usize) {
+        for vessel_id in idle.into_iter().chain((0..vessels.len()).filter(|&v| has_voyage[v] && Some(v) != idle)) {
+            for day in 0..DAYS_IN_PERIOD as usize {
+                if self.schedule.vessel_day_voyages.contains_key(&(vessel_id, day)) {
                     continue;
                 }
                 let mut voyage = Voyage::empty();
                 voyage.vessel_id = Some(vessel_id);
-                voyage.departure_day = Some(day_usize);
-                if let Some(vessel) = context.problem.vessels.get(vessel_id) {
-                    voyage.voyage_speed = Some(vessel.speed);
-                }
+                voyage.departure_day = Some(day);
+                voyage.voyage_speed = Some(vessels[vessel_id].speed);
                 voyage.sailing_time = Some(0.0);
                 voyage.waiting_time = Some(0.0);
                 let start_time = voyage.start_time().unwrap_or(0.0);
@@ -615,7 +562,7 @@ impl Solution {
                 self.voyages.push(std::cell::RefCell::new(voyage));
             }
         }
-        // It is redundant since we just filled the schedule, but it indicates that the schedule has empty voyages now.
+        // The schedule now holds empty voyages
         self.schedule.set_need_update(true);
     }
 
@@ -657,141 +604,34 @@ impl Solution {
         )
     }
 
-    /// Adds empty (idle) voyages for all vessels on their free days, and if there is a vessel with no assigned days, adds it as a new idle vessel.
-    ///
-    /// !!! TODO: Consider adding empty voyages only to days when vessel is free. Now it is added to all days with no departures.
-    /// !!! TODO: Select vessels in a random order instead of iterating in order.
-    pub fn add_idle_voyages_for_all_vessels(&mut self, context: &Context) {
-        use crate::structs::constants::DAYS_IN_PERIOD;
-        let mut vessel_has_voyage = vec![false; context.problem.vessels.len()];
-        // Mark vessels that have at least one voyage assigned
-        for voyage_cell in &self.voyages {
-            let voyage = voyage_cell.borrow();
-            if let Some(vessel_id) = voyage.vessel_id {
-                if vessel_id < vessel_has_voyage.len() {
-                    vessel_has_voyage[vessel_id] = true;
-                }
-            }
-        }
-        // Try to find one completely unused vessel
-        let maybe_idle_vessel = vessel_has_voyage.iter().position(|&used| !used);
-        if let Some(idle_vessel_id) = maybe_idle_vessel {
-            // Add empty voyages for all days for this idle vessel
-            for day in 0..DAYS_IN_PERIOD {
-                let mut voyage = Voyage::empty();
-                voyage.vessel_id = Some(idle_vessel_id);
-                voyage.departure_day = Some(day as usize);
-                if let Some(vessel) = context.problem.vessels.get(idle_vessel_id) {
-                    voyage.voyage_speed = Some(vessel.speed);
-                }
-                voyage.sailing_time = Some(0.0);
-                voyage.waiting_time = Some(0.0);
-                let start_time = voyage.start_time().unwrap_or(0.0);
-                voyage.arrival_time = Some(start_time);
-                voyage.end_time_at_base = Some(start_time);
-                voyage.load = Some(0);
-                self.schedule.assign_voyage(&voyage, &self._visits);
-                self.voyages.push(std::cell::RefCell::new(voyage));
-            }
-            vessel_has_voyage[idle_vessel_id] = true;
-        }
-        // For all other vessels, fill their free days with empty voyages
-        for (vessel_id, &used) in vessel_has_voyage.iter().enumerate() {
-            if !used {
-                continue;
-            } // skip the newly added idle vessel (already filled)
-            let mut assigned_days = std::collections::HashSet::new();
-            for day in 0..DAYS_IN_PERIOD {
-                let day_usize = day as usize;
-                if self
-                    .schedule
-                    .vessel_day_voyages
-                    .get(&(vessel_id, day_usize))
-                    .is_some()
-                {
-                    assigned_days.insert(day_usize);
-                }
-            }
-            for day in 0..DAYS_IN_PERIOD {
-                let day_usize = day as usize;
-                if assigned_days.contains(&day_usize) {
-                    continue;
-                }
-                let mut voyage = Voyage::empty();
-                voyage.vessel_id = Some(vessel_id);
-                voyage.departure_day = Some(day_usize);
-                if let Some(vessel) = context.problem.vessels.get(vessel_id) {
-                    voyage.voyage_speed = Some(vessel.speed);
-                }
-                voyage.sailing_time = Some(0.0);
-                voyage.waiting_time = Some(0.0);
-                let start_time = voyage.start_time().unwrap_or(0.0);
-                voyage.arrival_time = Some(start_time);
-                voyage.end_time_at_base = Some(start_time);
-                voyage.load = Some(0);
-                self.schedule.assign_voyage(&voyage, &self._visits);
-                self.voyages.push(std::cell::RefCell::new(voyage));
-            }
-        }
-        self.schedule.set_need_update(true);
-    }
-
     /// Returns (fixed_cost, variable_cost) for the solution.
     ///
     /// fixed cost = number of vessels used * vessel cost
     /// variable cost = sailing_time * fcs * fuel_cost + (wait_time + service_time) * fcw * fuel_cost
     pub fn cost_breakdown_with_context(&self, context: &Context) -> (f64, f64) {
-        use std::collections::HashSet;
-        let mut vessels_used = HashSet::new();
-        let mut fixed_cost = 0.0;
         let mut variable_cost = 0.0;
-        let fuel_cost = context.problem.fuel_price();
+        let used = self.vessels_in_use(context);
         for voyage_cell in &self.voyages {
             let voyage = voyage_cell.borrow();
-            // Only count non-empty voyages
-            if voyage.visit_ids.is_empty() {
+            let Some(vessel_id) = voyage.vessel_id else { continue };
+            if vessel_id >= used.len() {
                 continue;
             }
-            let vessel_id = match voyage.vessel_id {
-                Some(id) => id,
-                None => continue,
-            };
-            vessels_used.insert(vessel_id);
-            let vessel = match context.problem.vessels.get(vessel_id) {
-                Some(v) => v,
-                None => continue,
-            };
-            let sailing_time = voyage.sailing_time.unwrap_or(0.0);
-            let waiting_time = voyage.waiting_time.unwrap_or(0.0);
-            // Service time: sum of service times for all visits in this voyage
-            let service_time: f64 = voyage
-                .visit_ids
-                .iter()
-                .filter_map(|&vid| self._visits.get(vid))
-                .map(|v| {
-                    context
-                        .problem
-                        .installations
-                        .get(v.installation_id())
-                        .map(|inst| inst.get_service_time())
-                        .unwrap_or(0.0)
-                })
-                .sum();
-            let sailing_fuel = sailing_time * vessel.fcs;
-            let idle_fuel = (waiting_time + service_time) * vessel.fcw;
-            variable_cost += (sailing_fuel + idle_fuel) * fuel_cost;
+            variable_cost += self.voyage_variable_cost(
+                context,
+                vessel_id,
+                voyage.sailing_time.unwrap_or(0.0),
+                voyage.waiting_time.unwrap_or(0.0),
+                &voyage.visit_ids,
+            );
         }
-        for &vessel_id in &vessels_used {
-            if let Some(vessel) = context.problem.vessels.get(vessel_id) {
-                fixed_cost += vessel.cost;
-            }
-        }
-        log::debug!(
-            "Cost calculation: fixed_cost = {:.2}, variable_cost = {:.2}, total = {:.2}",
-            fixed_cost,
-            variable_cost,
-            fixed_cost + variable_cost
-        );
+        // summed in vessel order, so equal schedules give bit-identical totals
+        let fixed_cost: f64 = used
+            .iter()
+            .zip(&context.problem.vessels)
+            .filter(|(used, _)| **used)
+            .map(|(_, vessel)| vessel.cost)
+            .sum();
         (fixed_cost, variable_cost)
     }
 
@@ -802,93 +642,7 @@ impl Solution {
         fixed_cost + variable_cost
     }
 
-    /// Returns the cost of the solution if the given visit were unassigned (removal cost).
-    /// This version uses the same cost logic as cost_with_context.
-    /// Fast removal cost: calculates cost difference by removing the visit from the voyage, but does not update the full solution or re-solve TSP.
-    /// Not checked for correctness! Only a quick estimate, does not update all state.
-    pub fn cost_without_visit_fast(&self, visit_id: usize, context: &Context) -> f64 {
-        use std::collections::HashMap;
-        let mut fixed_cost = 0.0;
-        let mut variable_cost = 0.0;
-        let fuel_cost = context.problem.fuel_price();
-        let mut vessel_usage: HashMap<usize, usize> = HashMap::new();
-        for voyage_cell in &self.voyages {
-            let voyage = voyage_cell.borrow();
-            if voyage.visit_ids.contains(&visit_id) {
-                let mut new_voyage = voyage.clone();
-                new_voyage.visit_ids.retain(|&id| id != visit_id);
-                if new_voyage.visit_ids.is_empty() {
-                    continue;
-                }
-                let vessel_id = match new_voyage.vessel_id {
-                    Some(id) => id,
-                    None => continue,
-                };
-                *vessel_usage.entry(vessel_id).or_insert(0) += 1;
-                let vessel = match context.problem.vessels.get(vessel_id) {
-                    Some(v) => v,
-                    None => continue,
-                };
-                let sailing_time = new_voyage.sailing_time.unwrap_or(0.0);
-                let waiting_time = new_voyage.waiting_time.unwrap_or(0.0);
-                let service_time: f64 = new_voyage
-                    .visit_ids
-                    .iter()
-                    .filter_map(|&vid| self._visits.get(vid))
-                    .map(|v| {
-                        context
-                            .problem
-                            .installations
-                            .get(v.installation_id())
-                            .map(|inst| inst.get_service_time())
-                            .unwrap_or(0.0)
-                    })
-                    .sum();
-                let sailing_fuel = sailing_time * vessel.fcs;
-                let idle_fuel = (waiting_time + service_time) * vessel.fcw;
-                variable_cost += (sailing_fuel + idle_fuel) * fuel_cost;
-            } else if !voyage.visit_ids.is_empty() {
-                let vessel_id = match voyage.vessel_id {
-                    Some(id) => id,
-                    None => continue,
-                };
-                *vessel_usage.entry(vessel_id).or_insert(0) += 1;
-                let vessel = match context.problem.vessels.get(vessel_id) {
-                    Some(v) => v,
-                    None => continue,
-                };
-                let sailing_time = voyage.sailing_time.unwrap_or(0.0);
-                let waiting_time = voyage.waiting_time.unwrap_or(0.0);
-                let service_time: f64 = voyage
-                    .visit_ids
-                    .iter()
-                    .filter_map(|&vid| self._visits.get(vid))
-                    .map(|v| {
-                        context
-                            .problem
-                            .installations
-                            .get(v.installation_id())
-                            .map(|inst| inst.get_service_time())
-                            .unwrap_or(0.0)
-                    })
-                    .sum();
-                let sailing_fuel = sailing_time * vessel.fcs;
-                let idle_fuel = (waiting_time + service_time) * vessel.fcw;
-                variable_cost += (sailing_fuel + idle_fuel) * fuel_cost;
-            }
-        }
-        for (&vessel_id, &count) in &vessel_usage {
-            if count > 0 {
-                if let Some(vessel) = context.problem.vessels.get(vessel_id) {
-                    fixed_cost += vessel.cost;
-                }
-            }
-        }
-        fixed_cost + variable_cost
-    }
-
-    /// Accurate removal cost: clones the solution, unassigns the visit, updates the affected voyage, and computes the cost.
-    /// For best accuracy, the route should be re-optimized (TSP), but here we just remove the visit and update details.
+    /// Cost of the solution without one visit: unassign it, re-sequence its voyage and recompute.
     pub fn cost_without_visit_full(&self, visit_id: usize, context: &Context) -> f64 {
         let mut cloned = self.clone();
         // Unassign the visit
@@ -896,6 +650,85 @@ impl Solution {
         // Ensure consistency is updated after unassignment (recalculates voyage details and schedule)
         cloned.ensure_consistency_updated(context);
         cloned.cost_with_context(context)
+    }
+
+    /// For every assigned visit, how much cheaper the solution is without it (same value as
+    /// `cost_with_context - cost_without_visit_full`, computed from the affected voyage only).
+    /// Requires a consistent solution (see `ensure_consistency_updated`).
+    pub fn removal_savings(&self, context: &Context) -> Vec<(usize, f64)> {
+        let mut voyages_of_vessel = vec![0usize; context.problem.vessels.len()];
+        for voyage_cell in &self.voyages {
+            let voyage = voyage_cell.borrow();
+            if let Some(id) = voyage.vessel_id {
+                if !voyage.visit_ids.is_empty() {
+                    voyages_of_vessel[id] += 1;
+                }
+            }
+        }
+        let mut savings = Vec::new();
+        for voyage_cell in &self.voyages {
+            let voyage = voyage_cell.borrow();
+            let Some(vessel_id) = voyage.vessel_id else { continue };
+            let (speed, start) = match (voyage.speed(), voyage.start_time()) {
+                (Some(speed), Some(start)) => (speed, start),
+                _ => continue,
+            };
+            let with = self.voyage_variable_cost(
+                context,
+                vessel_id,
+                voyage.sailing_time.unwrap_or(0.0),
+                voyage.waiting_time.unwrap_or(0.0),
+                &voyage.visit_ids,
+            );
+            for &visit_id in &voyage.visit_ids {
+                let rest: Vec<usize> = voyage.visit_ids.iter().copied().filter(|&v| v != visit_id).collect();
+                let mut saving = with;
+                if rest.is_empty() {
+                    if voyages_of_vessel[vessel_id] == 1 {
+                        saving += context.problem.vessels[vessel_id].cost;
+                    }
+                } else {
+                    let result = context.tsp_solver.solve_visits(&rest, speed, start);
+                    saving -= self.voyage_variable_cost(
+                        context, vessel_id, result.sailing_time, result.waiting_time, &rest,
+                    );
+                }
+                savings.push((visit_id, saving));
+            }
+        }
+        savings
+    }
+
+    /// Identifies the schedule up to the exchange of identical vessels: for every used vessel its class and
+    /// its voyages (day, installations). Used to tell whether a schedule was accepted before.
+    pub fn signature(&self, context: &Context) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::collections::BTreeMap;
+        use std::hash::{Hash, Hasher};
+        let mut weeks: BTreeMap<usize, Vec<(usize, Vec<usize>)>> = BTreeMap::new();
+        for voyage_cell in &self.voyages {
+            let voyage = voyage_cell.borrow();
+            let (Some(vessel_id), Some(day)) = (voyage.vessel_id, voyage.departure_day) else { continue };
+            if voyage.visit_ids.is_empty() {
+                continue;
+            }
+            let mut installations: Vec<usize> =
+                voyage.visit_ids.iter().map(|&v| self._visits[v].installation_id()).collect();
+            installations.sort_unstable();
+            weeks.entry(vessel_id).or_default().push((day, installations));
+        }
+        let mut fleet: Vec<([u64; 5], Vec<(usize, Vec<usize>)>)> = weeks
+            .into_iter()
+            .map(|(vessel_id, mut voyages)| {
+                let v = &context.problem.vessels[vessel_id];
+                voyages.sort_unstable();
+                ([v.cost, v.deck_capacity, v.speed, v.fcs, v.fcw].map(f64::to_bits), voyages)
+            })
+            .collect();
+        fleet.sort_unstable();
+        let mut hasher = DefaultHasher::new();
+        fleet.hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Updates the total_cost field using the current state and context.

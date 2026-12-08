@@ -83,7 +83,7 @@ impl RepairOperator for FirstFitInsertion {
                     let Some(vessel_id) = voyage.vessel_id else {
                         continue;
                     };
-                    let tsp_result = context.tsp_solver.evaluate_greedy_insertion(&*voyage, visit_id);
+                    let tsp_result = context.tsp_solver.evaluate_insertion(&voyage, visit_id);
                     let new_start = voyage.start_time().unwrap_or(0.0);
                     let new_end = tsp_result.end_time;
                     solution.overlaps_with_real_voyages(vessel_id, voyage_id, new_start, new_end)

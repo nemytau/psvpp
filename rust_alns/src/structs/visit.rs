@@ -31,14 +31,17 @@ impl Visit {
         }
     }
 
-    pub fn assign_to_voyage(&mut self, voyage_id: usize) {
+    /// A visit sails on the departure day of the voyage that holds it.
+    pub fn assign_to_voyage(&mut self, voyage_id: usize, departure_day: usize) {
         self.assigned_voyage_id = Some(voyage_id);
         self.is_assigned = true;
+        self.departure_day = Some(departure_day);
     }
 
     pub fn unassign(&mut self) {
         self.assigned_voyage_id = None;
         self.is_assigned = false;
+        self.departure_day = None;
     }
 
     /// Returns the visit ID

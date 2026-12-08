@@ -178,16 +178,9 @@ impl Voyage {
         removed
     }
 
-    pub fn added_cost_from_result(&self, new_result: &TSPResult, context: &Context) -> f64 {
-        let old_cost = self.objective_cost(context);
-        let new_cost = new_result.arrival_time;
-        new_cost - old_cost
-    }
+    /// Voyage duration in hours (departure to arrival back at the base).
     pub fn objective_cost(&self, _context: &Context) -> f64 {
         self.arrival_time.unwrap_or(0.0) - self.start_time().unwrap_or(0.0)
-    }
-    pub fn objective_cost_from_result(&self, result: &TSPResult, _context: &Context) -> f64 {
-        result.arrival_time - self.start_time().unwrap_or(0.0)
     }
     pub fn get_visit_sequence(&self) -> Vec<usize> {
         self.visit_ids.clone()
@@ -197,26 +190,6 @@ impl Voyage {
         self.visit_ids.push(visit_id);
         self.route_dirty = true;
         self.state_dirty = true;
-    }
-
-    /// Update timing and metadata (sailing_time, waiting_time, arrival_time, end_time) using the current visit_ids order.
-    /// This does not solve TSP or change the route. Sets route_dirty = false after update.
-    pub fn update_details(&mut self, tsp_solver: &crate::utils::tsp_solver::TSPSolver) {
-        let speed = self
-            .speed()
-            .unwrap_or_else(|| panic!("Vessel speed must be set up for the voyage"));
-        let start_time = self
-            .start_time()
-            .unwrap_or_else(|| panic!("Start time must be set up for the voyage"));
-        // Use the visit_ids order directly, do not clone self or solve TSP
-        let route = tsp_solver.visit_sequence_to_route_public(&self.visit_ids);
-        let (sailing_time, waiting_time, arrival_time, end_time) =
-            tsp_solver.calculate_voyage_details_public(&route, speed, start_time);
-        self.sailing_time = Some(sailing_time);
-        self.waiting_time = Some(waiting_time);
-        self.arrival_time = Some(arrival_time);
-        self.end_time_at_base = Some(end_time);
-        self.route_dirty = false;
     }
 
     pub fn is_empty(&self) -> bool {

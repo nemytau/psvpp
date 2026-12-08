@@ -165,6 +165,8 @@ impl ImprovementOperator for FleetAndCostReduction {
             let mut origin_least_overlap_totals: Vec<(usize, f64)> = Vec::new();
             for (origin_vessel_id, origin_voyages) in &used_vessels {
                 let mut vessel_min_overlap_sum = 0.0;
+                // false once one of its voyages fits on no other used vessel
+                let mut can_be_emptied = true;
                 for voyage_id in origin_voyages {
                     let Some(&voyage_start) = solution.schedule.voyage_start_times.get(voyage_id)
                     else {
@@ -181,9 +183,12 @@ impl ImprovementOperator for FleetAndCostReduction {
                         origin_vessel_id,
                         describe_voyage(solution, *voyage_id)
                     );
+                    let load = voyage_load(solution, *voyage_id);
                     let mut best_target: Option<(usize, f64)> = None;
                     for (target_vessel_id, target_voyages) in &used_vessels {
-                        if target_vessel_id == origin_vessel_id {
+                        if target_vessel_id == origin_vessel_id
+                            || load as f64 > context.problem.vessels[*target_vessel_id].deck_capacity
+                        {
                             continue;
                         }
                         let mut overlaps = Vec::new();
@@ -251,10 +256,14 @@ impl ImprovementOperator for FleetAndCostReduction {
                     }
                     if let Some((_, overlap)) = best_target {
                         vessel_min_overlap_sum += overlap;
+                    } else if !voyage_is_empty {
+                        can_be_emptied = false;
                     }
                     least_overlap_targets.push((*voyage_id, best_target));
                 }
-                origin_least_overlap_totals.push((*origin_vessel_id, vessel_min_overlap_sum));
+                if can_be_emptied {
+                    origin_least_overlap_totals.push((*origin_vessel_id, vessel_min_overlap_sum));
+                }
             }
             let origin_with_least_overlap = origin_least_overlap_totals
                 .iter()
@@ -337,6 +346,11 @@ impl ImprovementOperator for FleetAndCostReduction {
                             let prev_vessel = voyage.vessel_id;
                             let dep_day = voyage.departure_day;
                             voyage.vessel_id = Some(target_vessel_id);
+                            voyage.voyage_speed = Some(context.problem.vessels[target_vessel_id].speed);
+                            let timing = context.tsp_solver.solve_for_voyage(&voyage);
+                            let end_time = timing.end_time;
+                            voyage.apply_tsp_result(timing);
+                            candidate_solution.schedule.voyage_end_times.insert(voyage_id, end_time);
                             (prev_vessel, dep_day)
                         };
                         let mut displaced_voyage: Option<usize> = None;
@@ -716,6 +730,66 @@ impl ImprovementOperator for FleetAndCostReduction {
                 writer.capture(iteration, "after", solution, context);
             }
             break;
+        }
+        move_to_cheaper_idle_vessels(solution, context);
+    }
+}
+
+fn voyage_load(solution: &Solution, voyage_id: usize) -> u32 {
+    solution
+        .voyages
+        .iter()
+        .map(|cell| cell.borrow())
+        .find(|voyage| voyage.id == voyage_id)
+        .map_or(0, |voyage| {
+            voyage.visit_ids.iter().map(|&v| solution.visit(v).map_or(0, |visit| visit.demand())).sum()
+        })
+}
+
+/// Kisialiou et al. (2018), Algorithm 3, last step: move all voyages of a vessel to a cheaper idle one
+/// (usually smaller), the most expensive vessels first.
+fn move_to_cheaper_idle_vessels(solution: &mut Solution, context: &Context) {
+    solution.ensure_consistency_updated(context);
+    let vessels = &context.problem.vessels;
+    let used = solution.vessels_in_use(context);
+    let mut origins: Vec<usize> = (0..vessels.len()).filter(|&v| used[v]).collect();
+    origins.sort_by(|&a, &b| vessels[b].cost.partial_cmp(&vessels[a].cost).unwrap().then(a.cmp(&b)));
+    for origin in origins {
+        let heaviest = solution
+            .voyages
+            .iter()
+            .map(|cell| cell.borrow())
+            .filter(|voyage| voyage.vessel_id == Some(origin))
+            .map(|voyage| voyage_load(solution, voyage.id))
+            .max()
+            .unwrap_or(0);
+        let in_use = solution.vessels_in_use(context);
+        let mut idle: Vec<usize> = (0..vessels.len())
+            .filter(|&v| !in_use[v] && vessels[v].cost < vessels[origin].cost && vessels[v].deck_capacity >= heaviest as f64)
+            .collect();
+        idle.sort_by(|&a, &b| vessels[a].cost.partial_cmp(&vessels[b].cost).unwrap().then(a.cmp(&b)));
+        // vessels of one class behave alike: one attempt per class
+        idle.dedup_by(|&mut a, &mut b| {
+            let (x, y) = (&vessels[a], &vessels[b]);
+            (x.cost, x.deck_capacity, x.speed, x.fcs, x.fcw) == (y.cost, y.deck_capacity, y.speed, y.fcs, y.fcw)
+        });
+        let current_cost = solution.cost_with_context(context);
+        for target in idle {
+            let mut candidate = solution.clone();
+            for cell in &candidate.voyages {
+                let mut voyage = cell.borrow_mut();
+                if voyage.vessel_id == Some(origin) {
+                    voyage.vessel_id = Some(target);
+                    voyage.voyage_speed = Some(vessels[target].speed);
+                    voyage.route_dirty = true;
+                }
+            }
+            candidate.schedule.set_need_update(true);
+            candidate.ensure_consistency_updated(context);
+            if candidate.is_fully_feasible(context) && candidate.cost_with_context(context) < current_cost - 1e-6 {
+                *solution = candidate;
+                break;
+            }
         }
     }
 }

@@ -9,7 +9,7 @@ use crate::structs::context::Context;
 use crate::structs::solution::Solution;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::{INFINITY, NEG_INFINITY};
 use std::path::{Path, PathBuf};
 
@@ -69,6 +69,9 @@ pub struct ALNSMetrics {
     pub num_voyages: usize,
     pub num_empty_voyages: usize,
     pub num_vessels_used: usize,
+    /// Per deck-capacity class, smallest first: vessels used and vessels available.
+    pub vessels_used_by_class: Vec<usize>,
+    pub vessels_by_class: Vec<usize>,
     pub avg_voyage_utilization: f64,
     pub avg_vessel_load_utilization: f64,
     pub min_vessel_load_utilization: f64,
@@ -137,7 +140,11 @@ pub struct ALNSEngineSnapshot {
     pub initial_temperature: f64,
     pub algorithm_mode: ALNSAlgorithmMode,
     pub kisialiou_improvement_sequence_override: Option<Vec<usize>>,
+    pub accepted_signatures: HashSet<u64>,
 }
+
+/// Safety bound on the repeated improvement sequence (each repetition must lower the cost).
+const MAX_IMPROVEMENT_PASSES: usize = 100;
 
 /// Unified ALNS Engine - canonical implementation for all interfaces
 pub struct ALNSEngine {
@@ -165,6 +172,8 @@ pub struct ALNSEngine {
     pub kisialiou_improvement_sequence_override: Option<Vec<usize>>,
     /// CPU time spent constructing the initial solution (part of each restart's search).
     pub init_search_cpu_ns: u128,
+    /// Signatures of the schedules accepted in this restart (see `Solution::signature`).
+    pub accepted_signatures: HashSet<u64>,
 }
 
 /// Process CPU time in nanoseconds (CLOCK_PROCESS_CPUTIME_ID).
@@ -365,6 +374,7 @@ impl ALNSEngine {
 
         let initial_cost = initial_solution.total_cost;
         let aggressive_search_factor = aggressive_search_factor.clamp(0.0, 1.0);
+        let accepted_signatures = HashSet::from([initial_solution.signature(&context)]);
 
         Ok(Self {
             context,
@@ -390,6 +400,7 @@ impl ALNSEngine {
             algorithm_mode,
             kisialiou_improvement_sequence_override: None,
             init_search_cpu_ns,
+            accepted_signatures,
         })
     }
 
@@ -415,6 +426,7 @@ impl ALNSEngine {
             kisialiou_improvement_sequence_override: self
                 .kisialiou_improvement_sequence_override
                 .clone(),
+            accepted_signatures: self.accepted_signatures.clone(),
         }
     }
 
@@ -439,6 +451,7 @@ impl ALNSEngine {
         self.kisialiou_improvement_sequence_override = snapshot
             .kisialiou_improvement_sequence_override
             .clone();
+        self.accepted_signatures = snapshot.accepted_signatures.clone();
     }
 
     pub fn clear_kisialiou_improvement_sequence_override(&mut self) {
@@ -529,6 +542,8 @@ impl ALNSEngine {
             num_voyages: 0,
             num_empty_voyages: 0,
             num_vessels_used: 0,
+            vessels_used_by_class: Vec::new(),
+            vessels_by_class: Vec::new(),
             avg_voyage_utilization: 0.0,
             avg_vessel_load_utilization: 0.0,
             min_vessel_load_utilization: 0.0,
@@ -575,6 +590,7 @@ impl ALNSEngine {
         };
 
         self.initial_cost = initial_solution.total_cost;
+        self.accepted_signatures = HashSet::from([initial_solution.signature(&self.context)]);
         self.initial_solution = initial_solution.clone();
         self.current_solution = initial_solution.clone();
         self.best_solution = initial_solution;
@@ -968,9 +984,15 @@ impl ALNSEngine {
         // Capture cost after destroy+repair and track each improvement operator separately
         let mut previous_improvement_cost = candidate_solution.total_cost;
 
+        // Kisialiou et al. (2018), Algorithm 2: the improvement sequence is repeated while it improves the solution.
+        let repeat = self.algorithm_mode == ALNSAlgorithmMode::Kisialiou;
+        let mut passes = 0;
+        let mut pass_start_cost = previous_improvement_cost;
         let mut improvement_costs = Vec::with_capacity(improvement_sequence.len());
         let mut improvement_step_metrics = Vec::with_capacity(improvement_sequence.len());
-        for &idx in improvement_sequence.iter().filter(|_| repair_complete) {
+        let mut queue: std::collections::VecDeque<usize> =
+            improvement_sequence.iter().copied().filter(|_| repair_complete).collect();
+        while let Some(idx) = queue.pop_front() {
             let improvement_op = self.operator_registry.get_improvement_operator(idx);
             let cost_before = previous_improvement_cost;
             let improvement_start = std::time::Instant::now();
@@ -997,6 +1019,13 @@ impl ALNSEngine {
                 elapsed_ns: step_elapsed_ns,
             });
             previous_improvement_cost = cost_after;
+            if queue.is_empty() {
+                passes += 1;
+                if repeat && cost_after < pass_start_cost - 1e-6 && passes < MAX_IMPROVEMENT_PASSES {
+                    pass_start_cost = cost_after;
+                    queue.extend(improvement_sequence.iter().copied());
+                }
+            }
         }
 
         // Final cost update (redundant if improvements were applied, but safe)
@@ -1005,6 +1034,7 @@ impl ALNSEngine {
         let candidate_cost = candidate_solution.total_cost;
         let current_cost = self.current_solution.total_cost;
         let best_cost = self.best_solution.total_cost;
+        let candidate_signature = repair_complete.then(|| candidate_solution.signature(&self.context));
 
         // A candidate may only be accepted if it serves every visit and satisfies
         // all constraints; otherwise the current solution is kept for the next
@@ -1060,18 +1090,26 @@ impl ALNSEngine {
         self.iteration = iteration;
         self.alns_context.iteration = iteration;
 
-        // Reward operators based on performance
+        // Reward operators based on performance (Kisialiou et al. 2018, section 3.7): σ1 for a new best,
+        // σ2 for an improvement of the current solution not accepted before, σ3 for an accepted worse one.
+        self.alns_context.record_selection(destroy_operator_idx, repair_operator_idx);
+        let unseen = match candidate_signature {
+            Some(signature) if accepted => self.accepted_signatures.insert(signature),
+            _ => false,
+        };
         if is_new_best {
             self.alns_context
                 .reward_operator("destroy", destroy_operator_idx, 0);
             self.alns_context
                 .reward_operator("repair", repair_operator_idx, 0);
         } else if is_better_than_current {
-            self.alns_context
-                .reward_operator("destroy", destroy_operator_idx, 1);
-            self.alns_context
-                .reward_operator("repair", repair_operator_idx, 1);
-        } else if accepted {
+            if unseen {
+                self.alns_context
+                    .reward_operator("destroy", destroy_operator_idx, 1);
+                self.alns_context
+                    .reward_operator("repair", repair_operator_idx, 1);
+            }
+        } else if accepted && candidate_cost > current_cost + 1e-6 {
             self.alns_context
                 .reward_operator("destroy", destroy_operator_idx, 2);
             self.alns_context
@@ -1200,6 +1238,8 @@ impl ALNSEngine {
             num_voyages: structure_metrics.num_voyages,
             num_empty_voyages: structure_metrics.num_empty_voyages,
             num_vessels_used: structure_metrics.num_vessels_used,
+            vessels_used_by_class: structure_metrics.vessels_used_by_class.clone(),
+            vessels_by_class: structure_metrics.vessels_by_class.clone(),
             avg_voyage_utilization: structure_metrics.avg_voyage_utilization,
             avg_vessel_load_utilization: structure_metrics.avg_vessel_load_utilization,
             min_vessel_load_utilization: structure_metrics.min_vessel_load_utilization,
@@ -1322,6 +1362,7 @@ impl ALNSEngine {
         let candidate_cost = candidate_solution.total_cost;
         let current_cost = self.current_solution.total_cost;
         let best_cost = self.best_solution.total_cost;
+        let candidate_signature = candidate_solution.signature(&self.context);
 
         let accept = acceptance::accept(
             current_cost,
@@ -1356,6 +1397,9 @@ impl ALNSEngine {
             self.stagnation_count += 1;
         } else {
             self.stagnation_count += 1;
+        }
+        if accepted {
+            self.accepted_signatures.insert(candidate_signature);
         }
 
         self.temperature = acceptance::cool_down(self.temperature, self.theta, self.max_iterations);
@@ -1474,6 +1518,8 @@ impl ALNSEngine {
             num_voyages: structure_metrics.num_voyages,
             num_empty_voyages: structure_metrics.num_empty_voyages,
             num_vessels_used: structure_metrics.num_vessels_used,
+            vessels_used_by_class: structure_metrics.vessels_used_by_class.clone(),
+            vessels_by_class: structure_metrics.vessels_by_class.clone(),
             avg_voyage_utilization: structure_metrics.avg_voyage_utilization,
             avg_vessel_load_utilization: structure_metrics.avg_vessel_load_utilization,
             min_vessel_load_utilization: structure_metrics.min_vessel_load_utilization,
@@ -1614,6 +1660,8 @@ pub(crate) struct SolutionStructureMetrics {
     pub num_voyages: usize,
     pub num_empty_voyages: usize,
     pub num_vessels_used: usize,
+    pub vessels_used_by_class: Vec<usize>,
+    pub vessels_by_class: Vec<usize>,
     pub avg_voyage_utilization: f64,
     pub avg_vessel_load_utilization: f64,
     pub min_vessel_load_utilization: f64,
@@ -1632,7 +1680,7 @@ pub(crate) fn compute_solution_structure_metrics(
     let mut non_empty_voyages = 0usize;
     let mut total_visits = 0usize;
     let mut vessels_used: HashSet<usize> = HashSet::new();
-    let mut vessel_load_totals: HashMap<usize, (f64, usize)> = HashMap::new();
+    let mut vessel_load_totals: BTreeMap<usize, (f64, usize)> = BTreeMap::new();
     let mut vessel_time_totals: HashMap<usize, f64> = HashMap::new();
 
     for voyage_cell in &solution.voyages {
@@ -1692,10 +1740,25 @@ pub(crate) fn compute_solution_structure_metrics(
     let (avg_load, min_load, max_load) = summarize_utilization(&vessel_load_metrics);
     let (avg_time, min_time, max_time) = summarize_utilization(&vessel_time_metrics);
 
+    let mut classes: Vec<f64> = context.problem.vessels.iter().map(|v| v.deck_capacity).collect();
+    classes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    classes.dedup();
+    let mut vessels_by_class = vec![0; classes.len()];
+    let mut vessels_used_by_class = vec![0; classes.len()];
+    for (id, vessel) in context.problem.vessels.iter().enumerate() {
+        let class = classes.iter().position(|&c| c == vessel.deck_capacity).unwrap();
+        vessels_by_class[class] += 1;
+        if vessels_used.contains(&id) {
+            vessels_used_by_class[class] += 1;
+        }
+    }
+
     SolutionStructureMetrics {
         num_voyages: non_empty_voyages,
         num_empty_voyages: empty_voyages,
         num_vessels_used: vessels_used.len(),
+        vessels_used_by_class,
+        vessels_by_class,
         avg_voyage_utilization,
         avg_vessel_load_utilization: avg_load,
         min_vessel_load_utilization: min_load,

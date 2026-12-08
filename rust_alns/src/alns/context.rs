@@ -27,52 +27,41 @@ impl ALNSContext {
         self.repair_operator_counts.fill(0);
     }
 
-    // Call when an operator is selected and receives a reward (reward_idx: 0,1,2 for σ1,σ2,σ3)
-    pub fn reward_operator(&mut self, operator_type: &str, index: usize, reward_idx: usize) {
-        let reward = self.reward_values[reward_idx];
-        match operator_type {
-            "destroy" => {
-                if let Some(score) = self.destroy_operator_scores.get_mut(index) {
-                    *score += reward;
-                }
-                if let Some(count) = self.destroy_operator_counts.get_mut(index) {
-                    *count += 1;
-                }
-            }
-            "repair" => {
-                if let Some(score) = self.repair_operator_scores.get_mut(index) {
-                    *score += reward;
-                }
-                if let Some(count) = self.repair_operator_counts.get_mut(index) {
-                    *count += 1;
-                }
-            }
-            _ => {}
+    /// Count every use of a destroy and repair operator (theta in Kisialiou et al. 2018, section 3.7).
+    pub fn record_selection(&mut self, destroy: usize, repair: usize) {
+        if let Some(count) = self.destroy_operator_counts.get_mut(destroy) {
+            *count += 1;
+        }
+        if let Some(count) = self.repair_operator_counts.get_mut(repair) {
+            *count += 1;
         }
     }
 
-    // Call at the end of a segment to update weights
+    // Add a score to an operator (reward_idx: 0,1,2 for σ1,σ2,σ3)
+    pub fn reward_operator(&mut self, operator_type: &str, index: usize, reward_idx: usize) {
+        let reward = self.reward_values[reward_idx];
+        let scores = match operator_type {
+            "destroy" => &mut self.destroy_operator_scores,
+            "repair" => &mut self.repair_operator_scores,
+            _ => return,
+        };
+        if let Some(score) = scores.get_mut(index) {
+            *score += reward;
+        }
+    }
+
+    // Call at the end of a segment: w <- (1 - γ) w + γ π / θ. An operator not used in the segment keeps its weight.
     pub fn update_operator_weights(&mut self, operator_type: &str) {
-        match operator_type {
-            "destroy" => {
-                for i in 0..self.destroy_operator_weights.len() {
-                    let n = self.destroy_operator_counts[i].max(1) as f64;
-                    let pi = self.destroy_operator_scores[i];
-                    let w = self.destroy_operator_weights[i];
-                    self.destroy_operator_weights[i] =
-                        (1.0 - self.reaction_factor) * w + self.reaction_factor * (pi / n);
-                }
+        let gamma = self.reaction_factor;
+        let (weights, scores, counts) = match operator_type {
+            "destroy" => (&mut self.destroy_operator_weights, &self.destroy_operator_scores, &self.destroy_operator_counts),
+            "repair" => (&mut self.repair_operator_weights, &self.repair_operator_scores, &self.repair_operator_counts),
+            _ => return,
+        };
+        for ((weight, &score), &count) in weights.iter_mut().zip(scores).zip(counts) {
+            if count > 0 {
+                *weight = (1.0 - gamma) * *weight + gamma * score / count as f64;
             }
-            "repair" => {
-                for i in 0..self.repair_operator_weights.len() {
-                    let n = self.repair_operator_counts[i].max(1) as f64;
-                    let pi = self.repair_operator_scores[i];
-                    let w = self.repair_operator_weights[i];
-                    self.repair_operator_weights[i] =
-                        (1.0 - self.reaction_factor) * w + self.reaction_factor * (pi / n);
-                }
-            }
-            _ => {}
         }
     }
 

@@ -1,6 +1,6 @@
 # Known bugs in the engine and the RL state
 
-**Status, 2026-11-27: all open, nothing fixed.** Paper 1 is to be published with the results as they are; these are to be fixed afterwards. Every frozen result (tag `paper1-triple-v1`) was produced with all of them. File and line references are valid for that tag (engine and RL code unchanged on 2026-11-27).
+**Status, 2026-12-08: fixed on branch `exp13-final`** for the final experiment (`docs/PAPER1_FINAL_EXPERIMENT.md`), with tests in `rust_alns/tests/model_rules.rs`. Every frozen result (tag `paper1-triple-v1`) was produced with all of them. File and line references below are valid for that tag.
 
 | id | bug | hits | importance |
 |---|---|---|---|
@@ -9,7 +9,9 @@
 | D3 | Service time is taken from the wrong installation | all three methods | low |
 | D4 | RL state: unscaled inputs and dead inputs | RL-enhanced only | medium: the policy reacts to three raw costs only |
 | D5 | k-regret never picks a visit that has fewer than k options | all three methods | negligible now, grows once D1 is fixed |
-| S1 | Adaptive weights: divisor and rewards for unchanged schedules (**suspected**) | ALNS and ALNS-FI only | unknown |
+| S1 | Adaptive weights: divisor and rewards for unchanged schedules (**confirmed** 2026-12-08) | ALNS and ALNS-FI only | unknown |
+| D6 | Service may end after the installation's time window closes | all three methods | medium: schedules can break a stated constraint |
+| D7 | Voyage-number reduction gives up when the cheapest insertion is the voyage being removed | ALNS-FI and RL | low to medium |
 
 D1, D2, D3 and D5 are in the shared engine. Shared does not mean equal: the methods use the affected operators in different proportions (ALNS has no improvement operators, ALNS-FI runs its whole sequence every iteration, the RL policies mostly chose fleet and cost reduction, 62-75 %, and first-fit, 59-71 %). D4 and S1 each hit one side of the comparison. **No bug's effect on the comparison has been measured**; the nearest evidence is the split by demand level under D1.
 
@@ -155,7 +157,7 @@ There is no observation normalisation, and these enter the network raw:
 
 **Effect** (`scripts/analyze_state_dependence.py`, output `output/exp12_analysis/triple/state_dependence.md`). In all 13 frozen policies the first-layer tanh units are saturated (share with |output| > 0.999 on synthetic states from realistic ranges: 1.000). The action probabilities depend essentially on inputs 0-2 alone: resampling all other inputs changes them by at most 0.0012 (mean total-variation distance). Over states visited in evaluation, 10 of the 13 policies still vary (0.22-0.51 from their own average, mostly early in a restart); medium seed 44 and large seed 44 are static, large seed 42 nearly so.
 
-**Why the raw costs dominate** (arithmetic, 2026-12-08). Stable-Baselines3's `MlpPolicy` defaults to tanh with orthogonal initialisation at gain sqrt(2), so with 45 inputs the first-layer weights are about 0.21. One cost input alone then contributes about 9x10^5 to a pre-activation, and tanh of that is 1 to machine precision; on a realistic state vector all 64 units of the first layer saturate, the smallest pre-activation being about 3x10^4. Two things follow. The first layer gets no gradient, so it keeps its random initialisation for the whole of training. And it acts as a sign function whose signs only the costs can flip: against a cost term of 9x10^5 the iteration counter contributes about 63, vessels used about 1.5, and a ratio or a flag about 0.2. Simulating the layer, a cost fall of 0.5 % or 2 % over a restart flips no sign at all, 10 % flips one of the 64 and 30 % flips two. That is the mechanism behind the measured result above, and why the policies vary mostly early in a restart.
+**Why the raw costs dominate** (arithmetic, 2026-12-08). Stable-Baselines3's `MlpPolicy` defaults to tanh with orthogonal initialisation at gain sqrt(2), so with 45 inputs the first-layer weights are about 0.21. (Measured: root mean square 0.18, mean absolute value 0.14; the 0.21 above assumes orthonormal rows.) One cost input alone then contributes about 9x10^5 to a pre-activation, and tanh of that is 1 to machine precision; on a realistic state vector all 64 units of the first layer saturate, the smallest pre-activation being about 3x10^4. Two things follow. The first layer gets almost no gradient: in the frozen policies no weight moved by more than 0.019 from its initial value (`docs/PAPER1_POLICY_REVIEW.md`, section 3), though that was enough to move some switch points. And it acts as a sign function whose signs only the costs can flip: against a cost term of 9x10^5 the iteration counter contributes about 63, vessels used about 1.5, and a ratio or a flag about 0.2. Simulating the layer, a cost fall of 0.5 % or 2 % over a restart flips no sign at all, 10 % flips one of the 64 and 30 % flips two. That is the mechanism behind the measured result above, and why the policies vary mostly early in a restart.
 
 ### D4b. Dead or mislabelled inputs
 
@@ -193,22 +195,34 @@ In standard regret insertion such a visit is the most urgent and goes first. Her
 
 **Check after fixing.** Unit test: a visit with exactly one feasible voyage is inserted.
 
-## S1. Adaptive weight update (suspected, not verified against the sources)
+## S1. Adaptive weight update (confirmed against Kisialiou et al. 2018, section 3.7, on 2026-12-08)
 
 **What the code does** (`alns/context.rs:31-77`, `alns/engine.rs:1063-1085`):
 
 1. Every 50 iterations w ← 0.4 w + 0.6 π / n, where n counts **only the uses that earned a score** (`reward_operator` is the only place that increments it).
 2. Before the final aggressive phase, a candidate with **the same cost** as the current schedule is always accepted (`alns/acceptance.rs:11`, probability exp(0) = 1) and earns the "accepted" score of 20. There is no check whether a schedule was seen before.
 
-**What the usual rule is** (Ropke and Pisinger 2006, recalled from memory): n is the number of times the operator was **used** in the segment; scores are paid only for schedules not accepted before, and the third score only for a worse schedule that is accepted. What Kisialiou et al. (2018) do has not been checked. **Read both before changing anything.**
+**The rule of Kisialiou et al. (2018), section 3.7** (read 2026-12-08): the divisor is the number of times the operator was **selected** in the segment; the second score is given only for an improvement not accepted before, the third only when a **worse** solution is accepted. Ropke and Pisinger (2006), section 3.4, do the same and require both the second and third scores to be for unvisited solutions.
 
 **Why it matters.** With (1), an operator that scores once in twenty uses can get the same weight as one that scores every time. With (2), 72-85 % of all rewarded events in the reference runs were candidates of unchanged cost, so the weights largely reward leaving the schedule unchanged (`docs/EXP12_CHAIN_ANALYSIS.md`, section 11). Only the two baselines use these weights. Whether a fix would make them better or worse is not known.
 
+## D6. Service may end after the window closes (found 2026-12-08)
+
+`compute_wait_time` (`utils/tsp_solver.rs:479`) only asked whether the vessel **arrives** inside the window, so service could run past closing time, although the formulation requires completion inside it. Every service time in the data fits its window (at most 0.8 of it), so the rule can be enforced; at the base the old rule is kept, which allows the same next departure.
+
+## D7. Voyage-number reduction misses removals (found 2026-12-08)
+
+`operators/improvement/voyage_number_reduction.rs:41` ranked the `search_k` = 1 cheapest insertion and only then excluded the voyage being removed, so whenever that voyage (now empty) was the cheapest, the removal was reported impossible. Kisialiou et al. relocate into the **other** voyages, with deep greedy insertion (cheapest visit first); both are now done.
+
+## Found with the heterogeneous fleet (no effect on the frozen, homogeneous runs)
+
+Fleet reduction moved voyages onto other vessels without checking their capacity; it lacked the paper's last step (move a vessel's voyages to a cheaper idle vessel); the idle vessel offered during repair was the first unused one by id, not the largest as in the paper; the feasibility check did not test capacity.
+
 ## Smaller points to decide on (not established as bugs)
 
-- Voyage number reduction applies its best voyage removal even when the cost rises (`operators/improvement/voyage_number_reduction.rs:66-85`); the annealing test decides afterwards. Confirm this is intended.
-- RL training: all episodes on an instance start from the same initial schedule and engine seed, which probably limits variety.
-- Run manifests record no commit hash.
+- Voyage number reduction applies its best voyage removal even when the cost rises: **kept** (user, 2026-12-08; also Kisialiou's rule).
+- RL training: episodes now start from different initial schedules and engine seeds (decided 2026-12-08).
+- Run manifests record the commit, also on servers without git (`GIT_COMMIT` written by `deploy.sh`).
 - The `rust_alns_py` installed in the Mac's `py312` environment is an old build (2026-10-22); rebuild before running anything locally.
 
 ## Planned changes (decided, 2026-12-08)

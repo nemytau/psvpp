@@ -78,6 +78,7 @@ fn deep_swap_improves_cost() {
         0.85,
         1,
         ALNSAlgorithmMode::Baseline,
+        None,
     )
     .expect("Failed to initialize engine");
     let context = engine.context.clone();
@@ -93,7 +94,7 @@ fn deep_swap_improves_cost() {
 
     let mut improved = worse_solution.clone();
     let mut rng = StdRng::seed_from_u64(42);
-    DeepSwap.apply(&mut improved, &context, &mut rng);
+    DeepSwap { max_moves: None }.apply(&mut improved, &context, &mut rng);
     improved.ensure_consistency_updated(&context);
     let improved_cost = improved.cost_with_context(&context);
 

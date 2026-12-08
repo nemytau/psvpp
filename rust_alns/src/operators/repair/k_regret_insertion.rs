@@ -23,13 +23,26 @@ impl RepairOperator for KRegretInsertion {
         debug!(target: "operator::repair", "[KRegretInsertion] Starting with {} uninserted visits", uninserted_visits.len());
         while !uninserted_visits.is_empty() {
             let search_k = self.search_k.max(self.k).max(1);
+            // A visit with fewer than k feasible voyages has unbounded regret (Ropke and Pisinger 2006):
+            // fewest options first, then the cheapest; otherwise the largest regret.
+            let mut urgent: Option<(usize, f64, usize, usize)> = None; // options, cost, visit, voyage
             let mut best_visit: Option<usize> = None;
             let mut best_voyage: Option<usize> = None;
             let mut max_regret = f64::NEG_INFINITY;
 
             for &visit_id in &uninserted_visits {
                 let costs = solution.top_k_visit_insertion_costs(context, visit_id, search_k);
+                if costs.is_empty() {
+                    continue;
+                }
                 if costs.len() < self.k {
+                    let (voyage_id, cost) = costs[0];
+                    let better = urgent.map_or(true, |(options, best, _, _)| {
+                        costs.len() < options || (costs.len() == options && cost < best)
+                    });
+                    if better {
+                        urgent = Some((costs.len(), cost, visit_id, voyage_id));
+                    }
                     continue;
                 }
                 let regret = costs[self.k - 1].1 - costs[0].1;
@@ -38,6 +51,10 @@ impl RepairOperator for KRegretInsertion {
                     best_visit = Some(visit_id);
                     best_voyage = Some(costs[0].0);
                 }
+            }
+            if let Some((_, _, visit_id, voyage_id)) = urgent {
+                best_visit = Some(visit_id);
+                best_voyage = Some(voyage_id);
             }
             if let (Some(visit_id), Some(voyage_id)) = (best_visit, best_voyage) {
                 debug!(target: "operator::repair", "[KRegretInsertion] Iteration {}: Chosen insertion: visit_id={}, voyage_id={}, regret={:.2}", iteration, visit_id, voyage_id, max_regret);

@@ -115,6 +115,10 @@ N_TEST = 50
 # Experiment 11 structure (defaults reproduce Experiment 10's: one seed, all N_TEST instances, every instance).
 EXP11 = False
 EVAL_SEED = SEED          # evaluation seed of every task = the seed in the keys of the reference caches
+EVAL_SEEDS: tuple = ()    # several evaluation seeds per task (Experiment 13); empty = (EVAL_SEED,)
+EXP13 = False             # the final experiment (see _configure_exp13)
+MIX_CONTROL = False       # per trained model: a state-independent control playing its average action mix
+RANDOM_CONTROL = False    # per size: uniform random choice over the same action space
 TRAIN_SEEDS = {"small": (SEED,), "medium": (SEED,), "large": (SEED,)}  # one trained model per seed (the model is the replication unit)
 ALT_SEEDS: Dict[str, tuple] = {}      # training seeds of the second reward (alns_score_time_v1) per size; default: (SEED,)
 EXP12 = False                         # Experiment 12: improvement library, three reward arms (see _configure_exp12)
@@ -343,6 +347,50 @@ def _configure_exp12(smoke: bool = False, validation_tag: str = "", cfg_test: bo
         TEST_STRIDE = {}
 
 
+def _eval_seeds() -> tuple:
+    return EVAL_SEEDS or (EVAL_SEED,)
+
+
+def _configure_exp13(smoke: bool = False) -> None:
+    """The final experiment (2026-12): corrected engine, heterogeneous fleet (data/exp13), state features_v4, one training seed per
+    size, every method evaluated with seeds 42-44 (references, RL with sampled actions, and a fixed-mix control per model).
+    Every method's CPU budget is the search time of 10 ALNS-FI restarts (user's setting 2026-12-08; 5 before)."""
+    global PREFIX, DATA_ROOT, GENERATED, PROCESSED, QUEUE_DIR, STATUS_PATH, EVENTS_PATH, CACHE_DIR, QUEUE_MANIFEST
+    global EXP13, MIX_CONTROL, RANDOM_CONTROL, REF, MAIN_REWARDS, TRAIN_SEEDS, EVAL_SEEDS, TIMESTEPS, SIZES, N_TEST, N_TEST_BY_SIZE, TEST_STRIDE
+    global CONTROLS, SAMPLED_EVAL, REFERENCE_CHUNKS, EVAL_SHARDS, SMOKE, EXPORT_REFERENCES, REF_RESTARTS
+    _configure_exp11(smoke=smoke)
+    EXP13 = True
+    REF_RESTARTS = 10
+    _set_prefix("exp13smoke" if smoke else "exp13")
+    DATA_ROOT = REPO / "data" / "exp13"
+    GENERATED = DATA_ROOT / "generated"
+    PROCESSED = DATA_ROOT / "processed" / "alns"
+    CACHE_DIR = REPO / "runs" / "baseline_kisialiou_cache" / f"{PREFIX}_v1"
+    EXPORT_REFERENCES = True
+    REF = dict(action="op_triple_v2", state="features_v4")
+    MAIN_REWARDS[:] = [("g1", "gain_time_v1")]
+    MIX_CONTROL = True
+    RANDOM_CONTROL = True
+    SAMPLED_EVAL = True
+    CONTROLS = {s: () for s in ("small", "medium", "large")}
+    TRAIN_SEEDS = {s: (SEED,) for s in ("small", "medium", "large")}
+    TEST_STRIDE = {}
+    if smoke:
+        SMOKE = True
+        SIZES = ("small",)
+        TIMESTEPS = 3_000
+        EVAL_SEEDS = (42, 43)
+        N_TEST = 2
+        N_TEST_BY_SIZE = {}
+        REFERENCE_CHUNKS = {"small": 2}
+        EVAL_SHARDS = {"small": 2}
+    else:
+        SIZES = ("large", "medium", "small")
+        TIMESTEPS = 1_000_000
+        EVAL_SEEDS = (42, 43, 44)
+        N_TEST_BY_SIZE = {"small": 50, "medium": 50, "large": 50}
+
+
 def _set_prefix(prefix: str) -> None:
     global PREFIX, QUEUE_DIR, STATUS_PATH, EVENTS_PATH, QUEUE_MANIFEST
     PREFIX = prefix
@@ -493,7 +541,10 @@ def _generate_data() -> None:
 
 def ensure_data() -> Dict[str, SizeData]:
     needed = [PROCESSED / s / "test" for s in ("small", "medium", "large")]
-    if not all(p.is_dir() and len(list(p.iterdir())) >= 50 for p in needed) or not (GENERATED / "test_set_v2_design.csv").exists():
+    complete = all(p.is_dir() and len(list(p.iterdir())) >= 50 for p in needed) and (GENERATED / "test_set_v2_design.csv").exists()
+    if EXP13 and not complete:
+        raise SystemExit("data/exp13 is incomplete: run scripts/generate_exp13_datasets.py (never generate it here)")
+    if not complete:
         _generate_data()
     data: Dict[str, SizeData] = {}
     for size in SIZES:
@@ -629,7 +680,7 @@ def _common(size: str, indices: Optional[List[int]] = None, train_seed: int = SE
     """Shared command line. `indices` are positions in the full sorted test set (SizeData.orig), `train_seed` the model's seed;
     the evaluation seed is always EVAL_SEED, the seed in the keys of the reference caches."""
     cmd = [PY, "scripts/run_experiment_rl_improvement_mvp.py", "--sizes", size,
-           "--eval-seeds", str(EVAL_SEED), "--max-iterations", "300", "--seed", str(train_seed),
+           "--eval-seeds", ",".join(str(s) for s in _eval_seeds()), "--max-iterations", "300", "--seed", str(train_seed),
            "--baseline-action-module", BASELINE_MODULE, "--force-overwrite"]
     if indices is None:
         cmd += ["--datasets-per-size", str(N_TEST_BY_SIZE.get(size, N_TEST))]
@@ -715,6 +766,53 @@ def build_tasks(data: Dict[str, SizeData], alt_sizes: List[str], controls: bool)
                               REPO / "output" / f"{PREFIX}__{jtag}", REPO / "output" / f"{PREFIX}__{jtag}" / "summary.json",
                               {"shards": shard_tags}))
 
+        # fixed-mix control per model: its average action mix on training instances, played without looking at the state
+        for axis, reward, optional, tseed in (variants if MIX_CONTROL and controls else []):
+            jtag = f"{axis}__{reward}__{size}__s{tseed}"
+            model = REPO / "output" / f"{TRAIN_PREFIX or PREFIX}__{jtag}__train" / "model" / "ppo_rl_improvement_mvp.zip"
+            mix = model.with_name("action_mix.json")
+            tasks.append(Task("mix", f"{jtag}__mix", size, 5.0, [f"train:{jtag}__train"], False,
+                              [PY, "scripts/estimate_action_mix.py", "--model", str(model), "--size", size, "--seed", str(tseed),
+                               "--episodes", "4" if SMOKE else "60", "--out", str(mix)],
+                              f"{PREFIX}__{jtag}__mix", mix.parent, mix, {}))
+            ctag = f"control__mix__{size}__s{tseed}"
+            shard_tags = []
+            for si, group in enumerate(balanced_groups([k[i] * eval_ratio(size, sd.visits[i], "ctrl") / 60
+                                                         for i in range(len(k))], EVAL_SHARDS[size])):
+                stag = f"{ctag}__sh{si + 1:02d}"
+                sdir = REPO / "output" / f"{PREFIX}__{stag}"
+                cmd = _common(size, orig(group), tseed) + ["--action-module", REF["action"], "--state-module", REF["state"],
+                                              "--reward-module", reward, "--run-eval", "--resume", "--skip-cache-copy",
+                                              "--baseline-kisialiou-cache", str(merged_cache), "--policy", "mix",
+                                              "--mix-path", str(mix), "--run-tag", stag] + cap_args
+                mins = sum(k[i] * eval_ratio(size, sd.visits[i], "ctrl") for i in group) / 60
+                tasks.append(Task("eval", stag, size, mins, ref_tags + [f"mix:{jtag}__mix"], False, cmd, f"{PREFIX}__{stag}",
+                                  sdir, sdir / "summary.json", {"instances": [sd.names[i] for i in group], "job": ctag}))
+                shard_tags.append(f"eval:{stag}")
+            tasks.append(Task("merge", ctag, size, 1.0, shard_tags, False, [], f"{PREFIX}__{ctag}",
+                              REPO / "output" / f"{PREFIX}__{ctag}", REPO / "output" / f"{PREFIX}__{ctag}" / "summary.json",
+                              {"shards": shard_tags}))
+
+        # uniform random control: the same action space and loop, no learning
+        if RANDOM_CONTROL and controls:
+            ctag = f"control__random__{size}__s{SEED}"
+            shard_tags = []
+            for si, group in enumerate(balanced_groups([k[i] * eval_ratio(size, sd.visits[i], "ctrl") / 60
+                                                         for i in range(len(k))], EVAL_SHARDS[size])):
+                stag = f"{ctag}__sh{si + 1:02d}"
+                sdir = REPO / "output" / f"{PREFIX}__{stag}"
+                cmd = _common(size, orig(group)) + ["--action-module", REF["action"], "--state-module", REF["state"],
+                                              "--reward-module", MAIN_REWARDS[0][1], "--run-eval", "--resume", "--skip-cache-copy",
+                                              "--baseline-kisialiou-cache", str(merged_cache), "--policy", "random",
+                                              "--run-tag", stag] + cap_args
+                mins = sum(k[i] * eval_ratio(size, sd.visits[i], "ctrl") for i in group) / 60
+                tasks.append(Task("eval", stag, size, mins, ref_tags, False, cmd, f"{PREFIX}__{stag}", sdir,
+                                  sdir / "summary.json", {"instances": [sd.names[i] for i in group], "job": ctag}))
+                shard_tags.append(f"eval:{stag}")
+            tasks.append(Task("merge", ctag, size, 1.0, shard_tags, False, [], f"{PREFIX}__{ctag}",
+                              REPO / "output" / f"{PREFIX}__{ctag}", REPO / "output" / f"{PREFIX}__{ctag}" / "summary.json",
+                              {"shards": shard_tags}))
+
         # fixed-configuration controls: RL's collapsed triples without RL
         for ctl in (CONTROLS[size] if controls else ()):
             jtag = f"control__{CONTROL_PREFIX}_{ctl}__{size}__s{EVAL_SEED}"
@@ -754,6 +852,10 @@ def _event(text: str) -> None:
 
 
 def _git() -> Dict:
+    deployed = REPO / "GIT_COMMIT"   # written by scripts/server/deploy.sh: the server has no .git
+    if not (REPO / ".git").exists() and deployed.exists():
+        text = deployed.read_text()
+        return {"commit": text.split()[1] if text.startswith("commit:") else None, "deploy_record": text}
     def run(*args: str) -> str:
         return subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True).stdout.strip()
     info = {"commit": run("rev-parse", "HEAD"), "branch": run("rev-parse", "--abbrev-ref", "HEAD"),
@@ -816,7 +918,7 @@ def _task_complete(task: Task) -> bool:
             return False
     if task.kind == "ref":
         try:
-            return len(json.loads(task.done_file.read_text())) >= len(task.meta["instances"])
+            return len(json.loads(task.done_file.read_text())) >= len(task.meta["instances"]) * len(_eval_seeds())
         except (OSError, ValueError):
             return False
     return task.done()
@@ -875,7 +977,7 @@ def freeze_reference(size: str, target: Path) -> None:
     shutil.copy2(target, copy)
     content = json.loads(copy.read_text())
     manifest[target.name] = {
-        "size": size, "instances": len(content), "eval_seed": EVAL_SEED, "baseline_action_module": BASELINE_MODULE,
+        "size": size, "instances": len(content), "eval_seed": list(_eval_seeds()), "baseline_action_module": BASELINE_MODULE,
         "sha256": hashlib.sha256(copy.read_bytes()).hexdigest(), "frozen_at": datetime.now().isoformat(timespec="seconds"),
         "machine": {"platform": platform.platform(), "cpu_count": os.cpu_count()}, "git_commit": _git()["commit"],
         "note": "budget of every instance = search CPU seconds of Kisialiou's reference run on THIS machine type under "
@@ -976,7 +1078,7 @@ def merge_shards(task: Task) -> bool:
     rows: List[Dict] = []
     for d in shard_dirs:
         rows.extend(json.loads((d / "results.json").read_text()))
-    rows.sort(key=lambda r: (str(r["dataset"]), str(r["mode"])))
+    rows.sort(key=lambda r: (str(r["dataset"]), str(r["mode"]), int(r.get("seed", 0) or 0)))
     (out / "results.json").write_text(json.dumps(rows, indent=2))
     with (out / "results.csv").open("w", newline="") as handle:
         fields: List[str] = []
@@ -1053,7 +1155,8 @@ _fillers: List[subprocess.Popen] = []
 def _busy_job_processes() -> int:
     out = subprocess.run(["ps", "-Ao", "stat=,command="], capture_output=True, text=True).stdout
     return sum(1 for line in out.splitlines()
-               if "run_experiment_rl_improvement_mvp.py" in line and not line.lstrip().startswith("T"))
+               if ("run_experiment_rl_improvement_mvp.py" in line or "estimate_action_mix.py" in line)
+               and not line.lstrip().startswith("T"))
 
 
 def _budgeted_running() -> bool:
@@ -1284,16 +1387,16 @@ def write_queue_manifest(tasks: List[Task], args: argparse.Namespace, data: Dict
     if QUEUE_MANIFEST.exists():  # a later stage (e.g. the second reward) must not overwrite the record of the earlier one
         QUEUE_MANIFEST.replace(QUEUE_MANIFEST.with_name(f"{QUEUE_MANIFEST.stem}.prev_{datetime.now():%Y%m%d_%H%M%S}.json"))
     manifest = {
-        "kind": "experiment_12_queue" if EXP12 else "experiment_11_queue" if EXP11 else "experiment_8_rerun_queue", "prefix": PREFIX, "created_at": datetime.now().isoformat(),
+        "kind": "experiment_13_queue" if EXP13 else "experiment_12_queue" if EXP12 else "experiment_11_queue" if EXP11 else "experiment_8_rerun_queue", "prefix": PREFIX, "created_at": datetime.now().isoformat(),
         "arguments": vars(args), "git": _git(),
         "machine": {"platform": platform.platform(), "python": PY, "cpu_count": os.cpu_count(), "workers": args.workers},
         "protocol": {
-            "time_budget": "search CPU time of Kisialiou's 5 reference restarts (x 300 iterations); RL charged native per-decision cost",
+            "time_budget": f"search CPU time of Kisialiou's {REF_RESTARTS or 5} reference restarts (x 300 iterations); RL charged native per-decision cost",
             "baseline_action_module": BASELINE_MODULE,
             "constant_load": f"{args.workers} busy processes whenever a reference/evaluation task runs",
-            "seed": SEED, "train_seeds": TRAIN_SEEDS, "eval_seed": EVAL_SEED, "train_timesteps": TIMESTEPS, "ent_coef": 0.01,
+            "seed": SEED, "train_seeds": TRAIN_SEEDS, "eval_seeds": list(_eval_seeds()), "train_timesteps": TIMESTEPS, "ent_coef": 0.01,
             "progress_horizon": 300, "experiment_11": EXP11, "experiment_12": EXP12, "action_module": REF["action"],
-            "state_module": REF["state"], "main_rewards": MAIN_REWARDS, "action_module": REF["action"], "eval_seed": EVAL_SEED, "reference_restarts": REF_RESTARTS or 5, "train_prefix": TRAIN_PREFIX or PREFIX,
+            "state_module": REF["state"], "main_rewards": MAIN_REWARDS, "action_module": REF["action"], "mix_control": MIX_CONTROL, "random_control": RANDOM_CONTROL, "reference_restarts": REF_RESTARTS or 5, "train_prefix": TRAIN_PREFIX or PREFIX,
             "policy_eval": "sampled actions" if SAMPLED_EVAL else "greedy" + (" + sampled (mode rl_improvement_mvp_stochastic)" if STOCHASTIC_EVAL else ""), "n_test_by_size": N_TEST_BY_SIZE, "test_stride": TEST_STRIDE,
             "export_and_freeze_references": EXPORT_REFERENCES,
             "operator_log_restarts": OPERATOR_LOG_RESTARTS, "n_test_per_size": N_TEST,
@@ -1386,6 +1489,9 @@ def main() -> None:
                         help="Experiment 11: corrected engine and new cost model on fresh data (data/exp11), 3 training seeds on small/medium, "
                              "FCR and VNR controls, 50/50/10 test instances, capped operator logs + cost traces, frozen references; "
                              "with --smoke: 2 small instances under its own prefix")
+    parser.add_argument("--exp13", action="store_true",
+                        help="the final experiment: corrected engine, heterogeneous fleet, features_v4, 1 training seed, evaluation seeds "
+                             "42-44 for references, RL and the fixed-mix control; with --smoke: 2 small instances")
     parser.add_argument("--exp12", action="store_true",
                         help="Experiment 12: RL picks an improvement sequence from a library of 11 (destroy + repair fixed to random + first-fit), "
                              "three reward arms, 1M steps, evaluated against Experiment 11's frozen references; with --smoke: 2 small instances")
@@ -1430,7 +1536,9 @@ def main() -> None:
     parser.add_argument("--trajectory-log", action="store_true",
                         help="keep a compact cost trace of every restart (trajectory_*.jsonl.gz next to the operator logs)")
     args = parser.parse_args()
-    if args.oldpool_ablation:
+    if args.exp13:
+        _configure_exp13(smoke=args.smoke)
+    elif args.oldpool_ablation:
         _configure_oldpool(smoke=args.smoke)
     elif args.exp12:
         _configure_exp12(smoke=args.smoke, validation_tag=args.validation, cfg_test=args.cfg_test, extra_large=args.extra_large)
@@ -1453,7 +1561,7 @@ def main() -> None:
         args.alt_sizes = args.alt_sizes or "small"
     global TRAJECTORY_LOG, SIZES, TIMESTEPS, STOCHASTIC_EVAL, SAMPLED_EVAL
     STOCHASTIC_EVAL = bool(args.stochastic_eval)
-    SAMPLED_EVAL = bool(args.sampled_eval) or bool(args.sampled_reeval)
+    SAMPLED_EVAL = bool(args.sampled_eval) or bool(args.sampled_reeval) or EXP13
     if (args.validation or args.cfg_test or args.extra_large or args.action_space or args.reference_restarts or args.baseline_seed) and not args.exp12:
         parser.error("--validation, --cfg-test, --extra-large, --action-space, --reference-restarts and --baseline-seed belong to --exp12")
     if args.sampled_reeval and not args.exp11:

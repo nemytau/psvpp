@@ -27,6 +27,8 @@ fn metrics_to_pydict(py: Python<'_>, metrics: &ALNSMetrics) -> PyResult<PyObject
     solution_dict.set_item("num_voyages", metrics.num_voyages)?;
     solution_dict.set_item("num_empty_voyages", metrics.num_empty_voyages)?;
     solution_dict.set_item("num_vessels_used", metrics.num_vessels_used)?;
+    solution_dict.set_item("vessels_used_by_class", metrics.vessels_used_by_class.clone())?;
+    solution_dict.set_item("vessels_by_class", metrics.vessels_by_class.clone())?;
     solution_dict.set_item("avg_voyage_utilization", metrics.avg_voyage_utilization)?;
     solution_dict.set_item(
         "avg_vessel_load_utilization",
@@ -711,6 +713,8 @@ impl RustALNSInterface {
         dict.set_item("num_voyages", structure_metrics.num_voyages)?;
         dict.set_item("num_empty_voyages", structure_metrics.num_empty_voyages)?;
         dict.set_item("num_vessels_used", structure_metrics.num_vessels_used)?;
+        dict.set_item("vessels_used_by_class", structure_metrics.vessels_used_by_class.clone())?;
+        dict.set_item("vessels_by_class", structure_metrics.vessels_by_class.clone())?;
         dict.set_item(
             "avg_voyage_utilization",
             structure_metrics.avg_voyage_utilization,
